@@ -1,0 +1,7 @@
+# dsh-gemini-workflow bundle patch
+- insert:
+    - id: gemini-workflow
+      name: 'dsh-gemini-workflow'
+      config:
+        enableSandbox: true
+        models: {}

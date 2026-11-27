@@ -1,0 +1,27 @@
+{
+  "formation-permission-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/formation_guard.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "claude-turn-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node hooks/claude_turn_guard.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

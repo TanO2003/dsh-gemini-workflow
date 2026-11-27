@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build / pack artifacts
+*.tgz
+dist/
+
+# Runtime formation state (never commit run data)
+.formation/
+_work/
+
+# Logs & caches
+*.log
+npm-debug.log*
+__pycache__/
+*.pyc
+.pytest_cache/
+.sandbox-tests/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

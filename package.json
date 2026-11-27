@@ -1,0 +1,88 @@
+{
+  "name": "dsh-gemini-workflow",
+  "version": "2.0.4",
+  "type": "module",
+  "icon": "./icon.svg",
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "main": "./lib/index.js",
+  "license": "MIT",
+  "description": "DeepSeek Harness multi-model 4-stage formation workflow plugin with hard permission gates, Formation Console UI, locked subagents, and bundled research skills.",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./tiers": "./src/core/tiers.mjs",
+    "./model-router": "./src/core/model-router.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg",
+    "./icon.svg": "./icon.svg",
+    "./skills/*": "./skills/*"
+  },
+  "files": [
+    "lib",
+    "src",
+    "mcp",
+    "hooks",
+    "hooks.json",
+    "agents",
+    "rules",
+    "skills",
+    "scripts",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "test"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ],
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-llm": "*",
+    "@deepseek-ai/dsh-skill": "*",
+    "@deepseek-ai/schemastery": "*",
+    "react": "^18.0.0 || ^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-skill": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "test:unit": "node --test test/unit/*.test.mjs",
+    "test:mcp": "node mcp/test_formation.mjs",
+    "test:hooks": "node -e \"const {spawnSync}=require('node:child_process');for(const b of ['python','python3']){const r=spawnSync(b,['hooks/test_guard.py'],{stdio:'inherit'});if(!r.error&&r.status!==9009)process.exit(r.status??1);}console.error('Python not found');process.exit(1);\"",
+    "test:dsh": "node test/test_dsh_plugin.mjs",
+    "test:e2e": "node --test test/e2e/native-formation.test.mjs test/e2e/tier1_ef12_console_focus.test.mjs",
+    "test": "npm run test:unit && npm run test:dsh && npm run test:hooks && npm run test:mcp && npm run test:e2e",
+    "verify": "npm run build && npm test"
+  }
+}

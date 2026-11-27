@@ -1,0 +1,1831 @@
+// Generic low-token DAG executor core. Node stdlib only, no dependencies.
+// Exports: validatePlan(plan, limits, roles), runPlan(plan, options).
+//
+// Scope of the first version (stated honestly, also in README):
+// - model submits JSON plans only; no JS, routes, budgets or permissions in the plan
+// - code tasks can use an injected tool runner; other tasks use generate()
+// - the SVG check rejects the listed dangerous constructs but is NOT a full sanitizer
+// - input budget is enforced in UTF-8 bytes, not exact provider tokens
+// - output budget is a per-call reservation, not a provider billing hard cap
+// - cancellation is cooperative: a request already accepted by the provider may still be billed
+
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { isValidTier, resolveTierForPlan } from '../src/core/tiers.mjs';
+import { appendModelAudit, assertModelAllowedForStage, normalizeModelIdentity } from '../src/core/model-router.mjs';
+
+const ROLES = ['code', 'write', 'research', 'figure', 'review'];
+const FORMATS = ['text', 'json', 'python', 'svg'];
+
+const MAX_CALLS = 1000;
+const MAX_OUTPUT_TOKENS_PER_CALL = 65536;
+const AUTO_SPLIT_CODE_THRESHOLD = 2;
+
+export const DEFAULT_LIMITS = Object.freeze({
+  maxNodes: 12,
+  concurrency: 4,
+  maxCalls: MAX_CALLS,
+  maxInputBytesPerCall: 393216,
+  maxTotalInputBytes: 256 * 1024 * 1024,
+  maxOutputTokensPerCall: MAX_OUTPUT_TOKENS_PER_CALL,
+  maxTotalReservedOutputTokens: MAX_CALLS * MAX_OUTPUT_TOKENS_PER_CALL,
+  maxArtifactBytes: 131072,
+  maxTaskArtifactBytes: 262144,
+  callTimeoutMs: 300000,
+  runTimeoutMs: 3600000,
+  maxRepairs: 3,
+  maxSummaryChars: 2000,
+});
+const LIMIT_KEYS = Object.keys(DEFAULT_LIMITS);
+
+const ROLE_SYSTEM = Object.freeze({
+  code: 'You are the code worker of a DAG run. Produce the requested file contents exactly. Reply with one JSON object only.',
+  write: 'You are the writing worker of a DAG run. Produce the requested text. Reply with one JSON object only.',
+  research: 'You are the analysis worker of a DAG run. You have no network access and no tools; use the given inputs only. Reply with one JSON object only.',
+  figure: 'You are the figure worker of a DAG run. Produce SVG file contents as requested. Reply with one JSON object only.',
+  review: 'You are the review worker of a DAG run. Judge the given inputs and produce the requested text. Reply with one JSON object only.',
+});
+
+const ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const CONTROL_RE = /[\u0000-\u001f]/;
+const MAX_INSTRUCTION_CHARS = 20000;
+
+// ---------------------------------------------------------------- errors
+
+function err(code, message, scope) {
+  const e = new Error(message);
+  e.code = code;
+  if (scope) e.scope = scope;
+  return e;
+}
+const invalidPlan = (m) => err('EINVALIDPLAN', m);
+const accept = (m) => err('EACCEPT', m);
+
+// ---------------------------------------------------------------- helpers
+
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function isPlainObject(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function assertObject(v, label) {
+  if (!isPlainObject(v)) throw invalidPlan(`${label} must be an object`);
+}
+
+function assertNoExtra(obj, allowed, label) {
+  for (const k of Object.keys(obj)) {
+    if (!allowed.includes(k)) {
+      throw invalidPlan(`${label} has unsupported field "${k}" (allowed fields: ${allowed.join(', ')})`);
+    }
+  }
+}
+
+export function normalizeRelPath(p, label) {
+  if (typeof p !== 'string' || p.length === 0) throw invalidPlan(`${label} must be a non-empty string`);
+  if (p.length > 400) throw invalidPlan(`${label} is too long`);
+  if (CONTROL_RE.test(p)) throw invalidPlan(`${label} contains control characters`);
+  if (p.includes('\\')) throw invalidPlan(`${label} must use forward slashes only`);
+  if (p.startsWith('/')) throw invalidPlan(`${label} must be relative, got "${p}"`);
+  if (/^[A-Za-z]:/.test(p)) throw invalidPlan(`${label} must not contain a drive letter`);
+  if (p.includes(':')) throw invalidPlan(`${label} must not contain ":" (alternate data stream)`);
+  const segs = p.split('/');
+  for (const s of segs) {
+    if (s === '' || s === '.' || s === '..') throw invalidPlan(`${label} must not contain empty, "." or ".." segments`);
+    if (s !== s.trim() || s.endsWith('.')) throw invalidPlan(`${label} has a segment with leading/trailing space or trailing dot`);
+    const stem = s.split('.')[0];
+    if (RESERVED_RE.test(stem)) throw invalidPlan(`${label} uses the reserved Windows device name "${stem}"`);
+  }
+  return segs.join('/');
+}
+
+// CON, NUL, COM1... stay device names on Windows even with an extension
+const RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
+
+export function inside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+const WIN_TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+export async function atomicWriteFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmp = path.join(dir, `.${base}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
+  try {
+    await fs.writeFile(tmp, content);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        await fs.rename(tmp, filePath);
+        return;
+      } catch (e) {
+        if (!WIN_TRANSIENT_FS_CODES.has(e?.code)) throw e;
+        lastErr = e;
+        const delayMs = Math.min(350, 20 * (attempt + 1) + Math.floor(Math.random() * 25));
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    throw lastErr;
+  } finally {
+    await fs.unlink(tmp).catch(() => undefined);
+  }
+}
+
+// Directory confinement, one level at a time: an existing symlinked component
+// (.formation, runs/<x>, tasks/<id>, an artifact subdirectory) is resolved and rejected
+// before anything is created below it, so no write can be redirected outside the root.
+async function ensureDirChain(abs, rootReal, code) {
+  if (!inside(rootReal, abs)) throw err(code, `path escapes its container: ${abs}`);
+  const rel = path.relative(rootReal, abs);
+  if (rel === '') return rootReal;
+  let cur = rootReal;
+  for (const seg of rel.split(path.sep)) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = await fs.lstat(cur);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw err(code, `cannot inspect ${cur}: ${e.code || e.message}`);
+      try {
+        await fs.mkdir(cur);
+      } catch (mkErr) {
+        if (mkErr.code !== 'EEXIST') throw mkErr;
+      }
+      st = await fs.lstat(cur);
+    }
+    if (st.isSymbolicLink()) {
+      let real;
+      try {
+        real = await fs.realpath(cur);
+      } catch {
+        throw err(code, `${cur} is a dangling symlink`);
+      }
+      if (!inside(rootReal, real)) throw err(code, `${cur} resolves outside the root (symlink escape)`);
+      cur = real;
+    } else if (!st.isDirectory()) {
+      throw err(code, `${cur} exists and is not a directory`);
+    }
+  }
+  const finalReal = await fs.realpath(abs);
+  if (!inside(rootReal, finalReal)) throw err(code, `${abs} resolves outside the root (symlink escape)`);
+  return finalReal;
+}
+
+// Reads: resolve the real target first and check the container before opening.
+async function realFileInside(abs, rootReal, code, label) {
+  let real;
+  try {
+    real = await fs.realpath(abs);
+  } catch {
+    throw err(code, `${label} is missing`);
+  }
+  if (!inside(rootReal, real)) throw err(code, `${label} resolves outside its container (symlink escape)`);
+  return real;
+}
+
+function nonNegInt(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+}
+
+const NODE_STATUSES = ['pending', 'running', 'completed', 'paused', 'failed', 'blocked', 'cancelled'];
+
+// A resumed state is never repaired, only refused: a wrong budget or attempt count
+// would silently change what the run is allowed to spend.
+function assertStateShape(state) {
+  const bad = (m) => err('ESTATE', `state.json is malformed (${m}); refusing to continue instead of resetting counters`);
+  if (!isPlainObject(state)) throw bad('not an object');
+  if (state.version !== 1) throw bad('version must be 1');
+  if (!isPlainObject(state.budget)) throw bad('budget must be an object');
+  for (const k of ['calls', 'inputBytes', 'outputTokensReserved']) {
+    if (!nonNegInt(state.budget[k])) throw bad(`budget.${k} must be a non-negative integer`);
+  }
+  if (!isPlainObject(state.nodes)) throw bad('nodes must be an object');
+  for (const [id, n] of Object.entries(state.nodes)) {
+    if (!isPlainObject(n)) throw bad(`nodes.${id} must be an object`);
+    if (!nonNegInt(n.attempts) || !nonNegInt(n.repairs)) throw bad(`nodes.${id}.attempts/repairs must be non-negative integers`);
+    if (!NODE_STATUSES.includes(n.status)) throw bad(`nodes.${id}.status is not a known status`);
+    if (!Array.isArray(n.outputs)) throw bad(`nodes.${id}.outputs must be an array`);
+    for (const rec of n.outputs) {
+      if (!isPlainObject(rec) || typeof rec.path !== 'string' || typeof rec.sha256 !== 'string' || !nonNegInt(rec.bytes)) {
+        throw bad(`nodes.${id}.outputs entries must be {path, bytes, sha256}`);
+      }
+    }
+    if (n.calls !== undefined && !Array.isArray(n.calls)) throw bad(`nodes.${id}.calls must be an array`);
+    if (n.inputDigest !== undefined && typeof n.inputDigest !== 'string') throw bad(`nodes.${id}.inputDigest must be a string`);
+  }
+  if (state.runtimeLimits !== undefined && !isPlainObject(state.runtimeLimits)) {
+    throw bad('runtimeLimits must be an object');
+  }
+}
+
+// Adapter-supplied per-role system prompts. They are trusted input from outside the plan,
+// they are counted in the input budget, and they are part of the resume fingerprint.
+function normalizeSystemPrompts(v) {
+  if (v === undefined || v === null) return null;
+  if (!isPlainObject(v)) throw err('EINVALIDOPTIONS', 'options.systemPrompts must be an object');
+  for (const k of Object.keys(v)) {
+    if (!ROLES.includes(k)) throw err('EINVALIDOPTIONS', `options.systemPrompts has unsupported role "${k}"`);
+  }
+  const out = {};
+  for (const r of ROLES) {
+    if (!Object.prototype.hasOwnProperty.call(v, r)) continue;
+    const s = v[r];
+    if (typeof s !== 'string' || s.trim() === '') throw err('EINVALIDOPTIONS', `options.systemPrompts.${r} must be a non-empty string`);
+    if (s.length > 8000) throw err('EINVALIDOPTIONS', `options.systemPrompts.${r} is too long`);
+    out[r] = s;
+  }
+  return out;
+}
+
+// Keep provider usage metadata for later token accounting; the parent summary stays short.
+function persistableUsage(usage) {
+  if (usage === undefined || usage === null) return null;
+  let copy;
+  try {
+    copy = JSON.parse(JSON.stringify(usage));
+  } catch {
+    return { note: 'usage was not JSON-serializable' };
+  }
+  const text = JSON.stringify(copy);
+  if (text.length <= 4000) return copy;
+  return { note: 'usage too large to persist', keys: Object.keys(usage).slice(0, 32), chars: text.length };
+}
+
+function truncate(s, n) {
+  const str = String(s ?? '');
+  if (n <= 0) return '';
+  return str.length <= n ? str : str.slice(0, n - 1) + '\u2026';
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+// ---------------------------------------------------------------- limits / roles
+
+const OPTIONAL_TIER_LIMIT_KEYS = ['maxRounds', 'supervisorMaxExtensions', 'hardRoundCeiling'];
+
+export function normalizeLimits(limits) {
+  const src = limits === undefined || limits === null ? {} : limits;
+  if (!isPlainObject(src)) throw err('EINVALIDLIMITS', 'limits must be an object');
+  for (const k of Object.keys(src)) {
+    if (!LIMIT_KEYS.includes(k) && !OPTIONAL_TIER_LIMIT_KEYS.includes(k)) {
+      throw err('EINVALIDLIMITS', `limits has unsupported field "${k}"`);
+    }
+  }
+  const out = {};
+  for (const k of LIMIT_KEYS) {
+    const v = Object.prototype.hasOwnProperty.call(src, k) ? src[k] : DEFAULT_LIMITS[k];
+    const min = k === 'maxRepairs' ? 0 : 1;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < min) {
+      throw err('EINVALIDLIMITS', `limits.${k} must be an integer >= ${min}`);
+    }
+    out[k] = v;
+  }
+  for (const k of OPTIONAL_TIER_LIMIT_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(src, k) || src[k] === undefined) continue;
+    const v = src[k];
+    const min = k === 'supervisorMaxExtensions' ? 0 : 1;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < min) {
+      throw err('EINVALIDLIMITS', `limits.${k} must be an integer >= ${min}`);
+    }
+    out[k] = v;
+  }
+  if (out.maxRepairs > 5) throw err('EINVALIDLIMITS', 'limits.maxRepairs must be between 0 and 5');
+  return out;
+}
+
+function normalizeRoles(roles) {
+  if (roles === undefined || roles === null) return null;
+  if (!isPlainObject(roles)) throw err('EINVALIDROLES', 'roles must be an object');
+  for (const k of Object.keys(roles)) {
+    if (!ROLES.includes(k)) throw err('EINVALIDROLES', `roles has unsupported field "${k}"`);
+  }
+  const out = {};
+  for (const r of ROLES) {
+    const v = roles[r];
+    if (!isPlainObject(v)) throw err('EINVALIDROLES', `roles.${r} must be an object with provider and model`);
+    for (const k of Object.keys(v)) {
+      if (k !== 'provider' && k !== 'model') throw err('EINVALIDROLES', `roles.${r} has unsupported field "${k}"`);
+    }
+    if (typeof v.provider !== 'string' || v.provider.trim() === '') throw err('EINVALIDROLES', `roles.${r}.provider must be a non-empty string`);
+    if (typeof v.model !== 'string' || v.model.trim() === '') throw err('EINVALIDROLES', `roles.${r}.model must be a non-empty string`);
+    out[r] = { provider: v.provider, model: v.model };
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- plan validation
+
+function normalizePlan(plan, limits) {
+  assertObject(plan, 'plan');
+  assertNoExtra(plan, ['version', 'name', 'tasks', 'tier', 'tierReason', 'workloadEstimate', 'limits', 'enabledStages', 'tests'], 'plan');
+  if (plan.version !== 1) throw invalidPlan('plan.version must be 1');
+  if (typeof plan.name !== 'string' || plan.name.trim() === '') throw invalidPlan('plan.name must be a non-empty string');
+  if (plan.name.length > 200) throw invalidPlan('plan.name is too long');
+  if (plan.tier !== undefined && !isValidTier(plan.tier)) {
+    throw err('EINVALIDTIER', `plan.tier "${String(plan.tier)}" is invalid (expected compact, standard, heavy, or intensive)`);
+  }
+  let tierMeta = null;
+  if (
+    plan.tier !== undefined ||
+    plan.tierReason !== undefined ||
+    plan.workloadEstimate !== undefined ||
+    plan.limits !== undefined
+  ) {
+    tierMeta = resolveTierForPlan(plan, plan.limits);
+  }
+  const effectiveMaxNodes = tierMeta?.initialLimits?.maxNodes ?? limits.maxNodes;
+  const enabledStages = plan.enabledStages ?? [1, 2, 3, 4];
+  if (!Array.isArray(enabledStages) ||
+      !['1,2,3,4', '2,3', '4', '1,2'].includes(enabledStages.join(',')) ||
+      !enabledStages.every(Number.isInteger)) {
+    throw invalidPlan('enabledStages must be [1,2,3,4], [2,3], [4], or [1,2]');
+  }
+  if (!Array.isArray(plan.tasks) || plan.tasks.length === 0) throw invalidPlan('plan.tasks must be a non-empty array');
+  if (plan.tasks.length > effectiveMaxNodes) {
+    throw invalidPlan(`plan has ${plan.tasks.length} tasks, maxNodes is ${effectiveMaxNodes}`);
+  }
+
+  const ids = new Set();
+  const tasks = [];
+  plan.tasks.forEach((raw, i) => {
+    const where = `tasks[${i}]`;
+    assertObject(raw, where);
+    assertNoExtra(raw, ['id', 'role', 'instruction', 'dependsOn', 'inputs', 'outputs'], where);
+    if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) {
+      throw invalidPlan(`${where}.id must start with a lowercase letter and contain only a-z, 0-9 and "-", max 32 chars`);
+    }
+    const key = raw.id.toLowerCase();
+    if (ids.has(key)) throw invalidPlan(`duplicate task id "${raw.id}"`);
+    ids.add(key);
+    if (!ROLES.includes(raw.role)) throw invalidPlan(`${where}.role "${String(raw.role)}" is not one of ${ROLES.join(', ')}`);
+    if (typeof raw.instruction !== 'string' || raw.instruction.trim() === '') {
+      throw invalidPlan(`${where}.instruction must be a non-empty string`);
+    }
+    if (raw.instruction.length > MAX_INSTRUCTION_CHARS) throw invalidPlan(`${where}.instruction is too long`);
+
+    const dependsOn = raw.dependsOn === undefined ? [] : raw.dependsOn;
+    if (!Array.isArray(dependsOn)) throw invalidPlan(`${where}.dependsOn must be an array`);
+    if (dependsOn.length > limits.maxNodes) throw invalidPlan(`${where}.dependsOn is too long`);
+    const depSeen = new Set();
+    for (const d of dependsOn) {
+      if (typeof d !== 'string' || !ID_RE.test(d)) throw invalidPlan(`${where}.dependsOn has an invalid task id`);
+      if (d === raw.id) throw invalidPlan(`${where} must not depend on itself`);
+      if (depSeen.has(d)) throw invalidPlan(`${where}.dependsOn contains "${d}" twice`);
+      depSeen.add(d);
+    }
+
+    if (!Array.isArray(raw.outputs) || raw.outputs.length === 0) throw invalidPlan(`${where}.outputs must be a non-empty array`);
+    if (raw.outputs.length > 16) throw invalidPlan(`${where}.outputs has too many entries`);
+    const outSeen = new Set();
+    const outputs = raw.outputs.map((o, j) => {
+      const ow = `${where}.outputs[${j}]`;
+      assertObject(o, ow);
+      assertNoExtra(o, ['path', 'format', 'mustContain'], ow);
+      const p = normalizeRelPath(o.path, `${ow}.path`);
+      const pk = p.toLowerCase();
+      if (outSeen.has(pk)) throw invalidPlan(`${where} declares output "${p}" twice (paths are compared case-insensitively)`);
+      outSeen.add(pk);
+      const format = o.format === undefined ? 'text' : o.format;
+      if (!FORMATS.includes(format)) throw invalidPlan(`${ow}.format must be one of ${FORMATS.join(', ')}`);
+      let mustContain = [];
+      if (o.mustContain !== undefined) {
+        if (!Array.isArray(o.mustContain)) throw invalidPlan(`${ow}.mustContain must be an array of strings`);
+        if (o.mustContain.length > 20) throw invalidPlan(`${ow}.mustContain has too many entries`);
+        mustContain = o.mustContain.map((m, k) => {
+          if (typeof m !== 'string' || m.length === 0) throw invalidPlan(`${ow}.mustContain[${k}] must be a non-empty string`);
+          if (m.length > 200) throw invalidPlan(`${ow}.mustContain[${k}] is too long`);
+          return m;
+        });
+      }
+      return { path: p, format, mustContain };
+    });
+
+    const inputsIn = raw.inputs === undefined ? [] : raw.inputs;
+    if (!Array.isArray(inputsIn)) throw invalidPlan(`${where}.inputs must be an array`);
+    if (inputsIn.length > 32) throw invalidPlan(`${where}.inputs has too many entries`);
+    const inputs = inputsIn.map((inp, j) => {
+      const iw = `${where}.inputs[${j}]`;
+      assertObject(inp, iw);
+      if (inp.from === 'workspace') {
+        assertNoExtra(inp, ['from', 'path'], iw);
+        return { from: 'workspace', path: normalizeRelPath(inp.path, `${iw}.path`) };
+      }
+      if (inp.from === 'task') {
+        assertNoExtra(inp, ['from', 'path', 'task'], iw);
+        if (typeof inp.task !== 'string' || !ID_RE.test(inp.task)) throw invalidPlan(`${iw}.task must be a task id`);
+        const p = normalizeRelPath(inp.path, `${iw}.path`);
+        return { from: 'task', path: p, task: inp.task };
+      }
+      throw invalidPlan(`${iw}.from must be "workspace" or "task"`);
+    });
+
+    tasks.push({ id: raw.id, role: raw.role, instruction: raw.instruction, dependsOn: [...dependsOn], inputs, outputs });
+  });
+
+  // ids must exist, task inputs must come from direct dependencies and declared outputs
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  for (const t of tasks) {
+    for (const d of t.dependsOn) {
+      const dep = byId.get(d);
+      if (!dep) throw invalidPlan(`task "${t.id}" depends on unknown task "${d}"`);
+    }
+    for (const inp of t.inputs) {
+      if (inp.from !== 'task') continue;
+      if (!t.dependsOn.includes(inp.task)) throw invalidPlan(`task "${t.id}" input from "${inp.task}" which is not a direct dependency`);
+      const dep = byId.get(inp.task);
+      if (!dep.outputs.some((o) => o.path.toLowerCase() === inp.path.toLowerCase())) {
+        throw invalidPlan(`task "${t.id}" input "${inp.path}" is not a declared output of "${inp.task}"`);
+      }
+    }
+  }
+
+  // cycle check (DFS)
+  const color = new Map();
+  const visit = (id, stack) => {
+    const c = color.get(id);
+    if (c === 1) throw invalidPlan(`dependency cycle: ${[...stack, id].join(' -> ')}`);
+    if (c === 2) return;
+    color.set(id, 1);
+    for (const d of byId.get(id).dependsOn) visit(d, [...stack, id]);
+    color.set(id, 2);
+  };
+  for (const t of tasks) visit(t.id, []);
+
+  const out = { version: 1, name: plan.name, tasks };
+  if (plan.enabledStages !== undefined) out.enabledStages = [...enabledStages];
+  if (plan.tests !== undefined) {
+    if (!Array.isArray(plan.tests) || plan.tests.length > 32) throw invalidPlan('tests must be an array with at most 32 entries');
+    const testIds = new Set();
+    out.tests = plan.tests.map((test, i) => {
+      const label = `tests[${i}]`;
+      assertObject(test, label);
+      assertNoExtra(test, ['id', 'taskId', 'command', 'args', 'cwd', 'timeoutMs'], label);
+      if (!ID_RE.test(test.id || '') || testIds.has(test.id) || !ids.has(test.taskId)) throw invalidPlan(`${label} needs a unique id and an existing taskId`);
+      testIds.add(test.id);
+      if (!['python', 'pytest'].includes(test.command)) {
+        throw invalidPlan(`${label}.command must use the Python or pytest sandbox`);
+      }
+      if (!Array.isArray(test.args) || test.args.length > 32 ||
+          test.args.some((arg) => typeof arg !== 'string' || arg.length > 500 || arg.includes('\0'))) {
+        throw invalidPlan(`${label}.args must be an array of at most 32 short literal arguments`);
+      }
+      const cwd = test.cwd === undefined || test.cwd === '.' ? '.' : normalizeRelPath(test.cwd, `${label}.cwd`);
+      if (!Number.isSafeInteger(test.timeoutMs) || test.timeoutMs < 100 || test.timeoutMs > 120000) {
+        throw invalidPlan(`${label}.timeoutMs must be between 100 and 120000`);
+      }
+      return { id: test.id, taskId: test.taskId, command: test.command, args: [...test.args], cwd, timeoutMs: test.timeoutMs };
+    });
+  }
+  if (plan.tier !== undefined) out.tier = plan.tier;
+  if (tierMeta?.tierReason) out.tierReason = tierMeta.tierReason;
+  if (tierMeta?.workloadEstimate !== null && tierMeta?.workloadEstimate !== undefined) {
+    out.workloadEstimate = tierMeta.workloadEstimate;
+  }
+  if (plan.limits !== undefined) out.limits = plan.limits;
+  return out;
+}
+
+export function buildTaskPrompt(planName, task, parts, repairFeedback = '') {
+  const lines = [
+    `PLAN: ${planName}`,
+    `TASK: ${task.id}`,
+    `ROLE: ${task.role}`,
+    'INSTRUCTION:',
+    task.instruction,
+    '',
+    `INPUTS: ${parts.length}`,
+  ];
+  for (const p of parts) {
+    lines.push(`<<<${p.label}>>>`, p.text, '<<<END>>>');
+  }
+  if (repairFeedback) {
+    lines.push('');
+    lines.push('REVIEW_REPAIR_FEEDBACK (previous output was BLOCKED by independent review; fix all listed issues):');
+    lines.push(repairFeedback);
+  }
+  lines.push('');
+  lines.push(
+    'OUTPUTS_JSON: ' +
+      JSON.stringify(task.outputs.map((o) => ({ path: o.path, format: o.format, mustContain: o.mustContain }))),
+  );
+  lines.push(
+    'Reply with exactly one JSON object: {"summary":string,"files":[{"path":string,"content":string} | {"path":string,"edits":[{"old_text":string,"new_text":string}]}]}.'
+  );
+  lines.push(
+    'For modifying an existing workspace input file, you MAY use "edits" (exact unique old_text -> new_text replacements) to stay compact; for new files or full rewrites, use "content".'
+  );
+  lines.push('files must contain exactly these paths, once each: ' + task.outputs.map((o) => o.path).join(', '));
+  return lines.join('\n');
+}
+
+export async function preflightPlanInputs(validatedPlan, { root, limits, systemPrompts } = {}) {
+  const lim = normalizeLimits(limits);
+  const sysPrompts = { ...ROLE_SYSTEM, ...(systemPrompts || {}) };
+  const rootReal = await fs.realpath(path.resolve(root));
+  let totalKnownInputBytes = 0;
+  for (const task of validatedPlan.tasks) {
+    const parts = [];
+    const fileSizes = [];
+    for (const inp of task.inputs || []) {
+      if (inp.from !== 'workspace') continue;
+      const target = path.resolve(rootReal, inp.path);
+      if (!inside(rootReal, target)) {
+        throw err('EINPUTPATH', `task "${task.id}": workspace input "${inp.path}" escapes root`);
+      }
+      let real;
+      try {
+        real = await fs.realpath(target);
+      } catch (e) {
+        if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+          throw err('EINPUTMISSING', `task "${task.id}": workspace input not found: ${inp.path}`);
+        }
+        throw err('EINPUTREAD', `task "${task.id}": cannot access workspace input "${inp.path}": ${e.message}`);
+      }
+      if (!inside(rootReal, real)) {
+        throw err('EINPUTPATH', `task "${task.id}": workspace input "${inp.path}" resolves outside root`);
+      }
+      let st;
+      try {
+        st = await fs.stat(real);
+      } catch (e) {
+        throw err('EINPUTREAD', `task "${task.id}": cannot stat workspace input "${inp.path}": ${e.message}`);
+      }
+      if (!st.isFile()) {
+        throw err('EINPUTPATH', `task "${task.id}": workspace input is not a file: ${inp.path}`);
+      }
+      if (st.size > lim.maxInputBytesPerCall) {
+        throw err(
+          'EINPUTTOOBIG',
+          `task "${task.id}": workspace input "${inp.path}" is ${st.size} bytes (exceeds maxInputBytesPerCall=${lim.maxInputBytesPerCall}); slice/trim it into _work/ before locking`
+        );
+      }
+      let buf;
+      try {
+        buf = await fs.readFile(real);
+      } catch (e) {
+        throw err('EINPUTREAD', `task "${task.id}": cannot read workspace input "${inp.path}": ${e.message}`);
+      }
+      fileSizes.push(`${inp.path}=${st.size}B`);
+      parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8') });
+    }
+    const system = sysPrompts[task.role] || ROLE_SYSTEM[task.role];
+    const prompt = buildTaskPrompt(validatedPlan.name, task, parts);
+    const callBytes = Buffer.byteLength(system + prompt, 'utf8');
+    if (callBytes > lim.maxInputBytesPerCall) {
+      throw err(
+        'EINPUTPERCALL',
+        `task "${task.id}": exact first-call input is ${callBytes} bytes (exceeds maxInputBytesPerCall=${lim.maxInputBytesPerCall} by ${callBytes - lim.maxInputBytesPerCall} bytes; files: ${fileSizes.join(', ') || 'none'})`
+      );
+    }
+    totalKnownInputBytes += callBytes;
+  }
+  if (totalKnownInputBytes > lim.maxTotalInputBytes) {
+    throw err(
+      'EINPUTTOTAL',
+      `plan total known first-call inputs = ${totalKnownInputBytes} bytes (exceeds maxTotalInputBytes=${lim.maxTotalInputBytes})`
+    );
+  }
+  return { totalKnownInputBytes };
+}
+
+export function validatePlan(plan, limits, roles) {
+  const lim = normalizeLimits(limits);
+  if (roles !== undefined) normalizeRoles(roles);
+  return normalizePlan(plan, lim);
+}
+
+// ---------------------------------------------------------------- state io
+
+async function readJsonIfExists(file) {
+  try {
+    return { exists: true, data: JSON.parse(await fs.readFile(file, 'utf8')) };
+  } catch (e) {
+    if (e.code === 'ENOENT') return { exists: false, data: null };
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------- response validation
+
+function checkSvg(content) {
+  const reasons = [];
+  if (/<script[\s>]/i.test(content)) reasons.push('script element');
+  if (/\son[a-z]+\s*=/i.test(content)) reasons.push('inline event handler attribute');
+  if (/<foreignObject[\s>]/i.test(content)) reasons.push('foreignObject element');
+  if (/(?:xlink:href|href)\s*=\s*["']\s*(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(content)) reasons.push('external href');
+  if (reasons.length) throw accept(`SVG rejected: ${reasons.join(', ')}`);
+}
+
+const WRITE_DASH_RE = /——|--(?![a-zA-Z0-9-])/;
+const WRITE_DEFENSIVE_RE =
+  /不能证明|不足以说明|不代表|不等于|不意味着|不能确认|不保证|不能承诺|尚不能|无法证明|更准确地说|需要注意的是|尚待|仍需|暂定|仅作为|仅用于|只能说明|在一定程度上/;
+const WRITE_UNNUMBERED_RE = /见下图|见上图|如下图所示|如图所示|见下表|如表所示|见下式|见上式|如下式所示/;
+
+function checkWriteChineseRedlines(filePath, content) {
+  if (!/\.(md|txt|tex|rst)$/i.test(filePath) || !/[\u4e00-\u9fff]/.test(content)) return;
+  const hits = [];
+  const lines = content.split(/\r?\n/);
+  let inFence = false;
+  for (let i = 0; i < lines.length && hits.length < 6; i++) {
+    const raw = lines[i];
+    if (raw.trim().startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const cleaned = raw.replace(/`[^`]*`/g, '');
+    const m1 = cleaned.match(WRITE_DASH_RE);
+    if (m1) hits.push(`L${i + 1} 破折号 "${m1[0]}"`);
+    const m2 = cleaned.match(WRITE_DEFENSIVE_RE);
+    if (m2) hits.push(`L${i + 1} 防御性表达 "${m2[0]}"`);
+    const m3 = cleaned.match(WRITE_UNNUMBERED_RE);
+    if (m3) hits.push(`L${i + 1} 无编号引用 "${m3[0]}"`);
+  }
+  if (hits.length > 0) {
+    throw accept(`中文写作硬红线违规（${filePath}）：${hits.join('；')}。请删除破折号、防御性表达并补全图表/公式编号后重输出。`);
+  }
+}
+
+function resolvePythonBin() {
+  const isWin = process.platform === 'win32';
+  const check = (candidate) => {
+    try {
+      const st = fsSync.lstatSync(candidate);
+      if (st.isDirectory()) return false;
+      if (isWin && st.size === 0) return false;
+      const real = fsSync.realpathSync(candidate);
+      const rst = fsSync.statSync(real);
+      return rst.isFile() && (!isWin || rst.size > 0);
+    } catch {
+      return false;
+    }
+  };
+  const envPy = process.env.FORMATION_PYTHON && String(process.env.FORMATION_PYTHON).trim();
+  if (envPy && check(envPy)) return envPy;
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    if (isWin && /[\\/]Microsoft[\\/]WindowsApps(?:[\\/]|$)/i.test(dir)) continue;
+    for (const name of isWin ? ['python.exe'] : ['python3', 'python']) {
+      const candidate = path.join(dir, name);
+      if (check(candidate)) return candidate;
+    }
+  }
+  const dshHome =
+    process.env.DSH_HOME && String(process.env.DSH_HOME).trim()
+      ? String(process.env.DSH_HOME).trim()
+      : path.join(os.homedir(), '.dsh');
+  const dshPython = path.join(
+    dshHome,
+    'dsh-runtimes',
+    'dsh-primary-runtime',
+    'dependencies',
+    'python',
+    isWin ? 'python.exe' : path.join('bin', 'python3')
+  );
+  if (check(dshPython)) return dshPython;
+  if (process.platform === 'darwin') {
+    const macAppPy = '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/python/bin/python3';
+    if (check(macAppPy)) return macAppPy;
+  }
+  return isWin ? 'python' : 'python3';
+}
+
+function checkPythonSyntax(filePath, content, strict = false) {
+  return new Promise((resolve, reject) => {
+    const pyBin = resolvePythonBin();
+    const child = spawn(pyBin, ['-I', '-S', '-c', 'import sys, ast; ast.parse(sys.stdin.buffer.read().decode("utf-8-sig"))'], {
+      stdio: ['pipe', 'ignore', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1' },
+    });
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      if (strict) reject(accept(`Python syntax check timed out for "${filePath}"`));
+      else resolve();
+    }, 3000);
+    child.stderr.on('data', (d) => {
+      if (stderr.length < 1000) stderr += d.toString('utf8');
+    });
+    child.stdin.on('error', () => {});
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      if (strict) reject(accept(`Python syntax check unavailable for "${filePath}": ${e.message}`));
+      else resolve();
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        const msg = stderr.trim().split(/\r?\n/).slice(-3).join(' | ') || `exit ${code}`;
+        reject(accept(`Python syntax error in "${filePath}": ${msg}`));
+        return;
+      }
+      resolve();
+    });
+    try {
+      child.stdin.write(content, 'utf8');
+      child.stdin.end();
+    } catch {
+      /* handled by close/error */
+    }
+  });
+}
+
+function parseJsonObjectLoose(text) {
+  const s = text.trim();
+  try {
+    return JSON.parse(s);
+  } catch {
+    /* try fenced block */
+  }
+  const fenced = s.match(/```(?:json)?[ \t]*\r?\n?([\s\S]*?)\r?\n?```/i);
+  if (fenced) {
+    try {
+      return JSON.parse(fenced[1].trim());
+    } catch {
+      /* try outer braces */
+    }
+  }
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    return JSON.parse(s.slice(start, end + 1));
+  }
+  throw new Error('not valid JSON');
+}
+
+export function applySearchReplaceEdits(filePath, baseText, edits) {
+  if (typeof baseText !== 'string') {
+    throw accept(`reply file "${filePath}" uses "edits" but no existing workspace baseline file was provided in inputs; use "content" for new files`);
+  }
+  if (!Array.isArray(edits) || edits.length === 0) {
+    throw accept(`reply file "${filePath}" edits must be a non-empty array`);
+  }
+  // Normalize CRLF -> LF for matching so Windows CRLF files match LF model edits, then restore original EOL style.
+  const usesCrlf = baseText.includes('\r\n');
+  let cur = baseText.replace(/\r\n/g, '\n');
+  for (let i = 0; i < edits.length; i++) {
+    const ed = edits[i];
+    if (!isPlainObject(ed) || typeof ed.old_text !== 'string' || typeof ed.new_text !== 'string') {
+      throw accept(`reply file "${filePath}" edits[${i}] must have string old_text and new_text`);
+    }
+    const oldNorm = ed.old_text.replace(/\r\n/g, '\n');
+    const newNorm = ed.new_text.replace(/\r\n/g, '\n');
+    if (oldNorm.length === 0) {
+      throw accept(`reply file "${filePath}" edits[${i}].old_text must be non-empty`);
+    }
+    const first = cur.indexOf(oldNorm);
+    if (first === -1) {
+      throw accept(`reply file "${filePath}" edits[${i}].old_text not found in baseline file`);
+    }
+    if (cur.indexOf(oldNorm, first + 1) !== -1) {
+      throw accept(`reply file "${filePath}" edits[${i}].old_text matched multiple places; include more surrounding context`);
+    }
+    cur = cur.slice(0, first) + newNorm + cur.slice(first + oldNorm.length);
+  }
+  return usesCrlf ? cur.replace(/\n/g, '\r\n') : cur;
+}
+
+export async function validateOutput(o, content, role, limits, strictPython = false) {
+  if (!content.length) throw accept(`reply file "${o.path}" is empty`);
+  const bytes = Buffer.byteLength(content, 'utf8');
+  if (bytes > limits.maxArtifactBytes) throw accept(`reply file "${o.path}" is ${bytes} bytes, maxArtifactBytes is ${limits.maxArtifactBytes}`);
+  if (o.format === 'json') {
+    try {
+      JSON.parse(content);
+    } catch {
+      throw accept(`output "${o.path}" declares format json but content is not valid JSON`);
+    }
+  } else if (o.format === 'svg') {
+    checkSvg(content);
+  } else if (o.format === 'python' || (strictPython && /\.py$/i.test(o.path))) {
+    await checkPythonSyntax(o.path, content, strictPython);
+  }
+  if (role === 'write') checkWriteChineseRedlines(o.path, content);
+  for (const needle of o.mustContain || []) {
+    if (!content.includes(needle)) throw accept(`output "${o.path}" is missing required text ${JSON.stringify(needle)}`);
+  }
+  return { path: o.path, content, bytes };
+}
+
+export async function validateResponse(text, task, limits, baseTexts = null) {
+  if (typeof text !== 'string' || text.trim() === '') throw accept('model returned no text');
+  let obj;
+  try {
+    obj = parseJsonObjectLoose(text);
+  } catch {
+    throw accept('model reply is not valid JSON');
+  }
+  if (!isPlainObject(obj)) throw accept('model reply must be a JSON object');
+  for (const k of Object.keys(obj)) if (k !== 'summary' && k !== 'files') throw accept(`model reply has unsupported field "${k}"`);
+  if (typeof obj.summary !== 'string') throw accept('reply.summary must be a string');
+  if (!Array.isArray(obj.files)) throw accept('reply.files must be an array');
+  if (obj.files.length !== task.outputs.length) {
+    throw accept(`reply has ${obj.files.length} files, task declares ${task.outputs.length}`);
+  }
+  const declared = new Map(task.outputs.map((o) => [o.path.toLowerCase(), o]));
+  const files = new Map();
+  let total = 0;
+  for (const f of obj.files) {
+    if (!isPlainObject(f)) throw accept('each reply file must be an object');
+    for (const k of Object.keys(f)) if (k !== 'path' && k !== 'content' && k !== 'edits') throw accept(`reply file has unsupported field "${k}"`);
+    if (typeof f.path !== 'string') throw accept('reply file.path must be a string');
+    const key = f.path.toLowerCase();
+    const o = declared.get(key);
+    if (!o) throw accept(`reply file path "${f.path}" is not a declared output of task "${task.id}"`);
+    if (files.has(key)) throw accept(`reply file path "${f.path}" appears more than once`);
+    const hasContent = f.content !== undefined;
+    const hasEdits = f.edits !== undefined;
+    if (hasContent === hasEdits) {
+      throw accept(`reply file "${o.path}" must specify exactly one of "content" or "edits"`);
+    }
+    let finalContent;
+    if (hasEdits) {
+      const baseText = baseTexts ? baseTexts.get(key) : undefined;
+      finalContent = applySearchReplaceEdits(o.path, baseText, f.edits);
+    } else {
+      if (typeof f.content !== 'string') throw accept(`reply file "${o.path}" content must be a string`);
+      finalContent = f.content;
+    }
+    const entry = await validateOutput(o, finalContent, task.role, limits);
+    total += entry.bytes;
+    if (total > limits.maxTaskArtifactBytes) throw accept(`task artifacts total ${total} bytes, maxTaskArtifactBytes is ${limits.maxTaskArtifactBytes}`);
+    files.set(key, entry);
+  }
+  if (files.size !== task.outputs.length) throw accept('reply is missing declared outputs');
+  return { summary: truncate(obj.summary.trim(), 400), files };
+}
+
+// ---------------------------------------------------------------- runPlan
+
+export async function runPlan(plan, options) {
+  if (!isPlainObject(options)) throw err('EINVALIDOPTIONS', 'options must be an object');
+  const { root, runDir, roles, generate, signal, onProgress, systemPrompts,
+    repairNotes, repairId, executionId, requireState, sandboxRunner,
+    runtimeLimits, nativeRunner, manifest = null } = options;
+  const limits = normalizeLimits(options.limits);
+  const normalizedRoles = normalizeRoles(roles);
+  if (!normalizedRoles) throw err('EINVALIDROLES', 'options.roles must define all five fixed roles');
+  const thePlan = normalizePlan(plan, limits);
+  if (typeof generate !== 'function') throw err('EINVALIDOPTIONS', 'options.generate must be a function');
+  if (sandboxRunner !== undefined && typeof sandboxRunner !== 'function') {
+    throw err('EINVALIDOPTIONS', 'options.sandboxRunner must be a function');
+  }
+  if (typeof root !== 'string' || root.trim() === '') throw err('EINVALIDOPTIONS', 'options.root must be a directory path');
+  if (typeof runDir !== 'string' || runDir.trim() === '') throw err('EINVALIDOPTIONS', 'options.runDir must be a path');
+  const systems = normalizeSystemPrompts(systemPrompts);
+  const normalizedRepairs =
+    repairNotes && isPlainObject(repairNotes)
+      ? Object.fromEntries(
+          Object.entries(repairNotes)
+            .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim())
+            .map(([k, v]) => [k, v.trim().slice(0, 4000)])
+        )
+      : null;
+
+  const rootReal = await fs.realpath(path.resolve(root)).catch(() => {
+    throw err('EROOT', `root does not exist: ${root}`);
+  });
+  if (!(await fs.stat(rootReal)).isDirectory()) throw err('EROOT', 'root must be a directory');
+
+  const baseDir = path.join(rootReal, '.formation', 'runs');
+  const runAbs = path.resolve(rootReal, runDir);
+  if (!inside(baseDir, runAbs) || path.relative(baseDir, runAbs) === '') {
+    throw err('ERUNDIR', 'runDir must be a subdirectory of <root>/.formation/runs');
+  }
+  const baseReal = await ensureDirChain(baseDir, rootReal, 'ERUNDIR');
+  const runReal = await ensureDirChain(runAbs, rootReal, 'ERUNDIR');
+  if (!inside(baseReal, runReal) || path.relative(baseReal, runReal) === '') {
+    throw err('ERUNDIR', 'runDir resolves outside <root>/.formation/runs (symlink escape)');
+  }
+
+  const statePath = path.join(runReal, 'state.json');
+  const lockPath = path.join(runReal, 'lock');
+
+  const isPidAlive = (pid) => {
+    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return e && e.code === 'EPERM';
+    }
+  };
+
+  let lockHandle = null;
+  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt++) {
+    try {
+      lockHandle = await fs.open(lockPath, 'wx');
+      break;
+    } catch (e) {
+      if (e.code === 'EEXIST' && lockAttempt === 0) {
+        let stale = false;
+        try {
+          const rawLock = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+          if (rawLock && typeof rawLock.pid === 'number' && !isPidAlive(rawLock.pid)) {
+            stale = true;
+          }
+        } catch {
+          stale = false;
+        }
+        if (stale) {
+          await fs.unlink(lockPath).catch(() => undefined);
+          continue;
+        }
+      }
+      if (e.code === 'EEXIST') {
+        throw err('ELOCKED', `runDir is locked by another writer (${lockPath}); do not delete the lock while a run is active, verify and remove it manually`);
+      }
+      throw e;
+    }
+  }
+
+  let tmpSeq = 0;
+  let writeChain = Promise.resolve();
+  const activeControllers = new Set();
+  const emit = (ev) => {
+    if (typeof onProgress !== 'function') return;
+    try {
+      onProgress(ev);
+    } catch {
+      /* progress callbacks must not break a run */
+    }
+  };
+
+  let state = null;
+  let resumed = false;
+  let saveState = null;
+  let ownsState = false;
+  try {
+    await lockHandle.writeFile(JSON.stringify({ pid: process.pid, startedAt: nowIso() }));
+    // created after the lock inside try/finally so any failure cleans up the lock
+    const tasksRoot = await ensureDirChain(path.join(runReal, 'tasks'), runReal, 'ERUNDIR');
+
+    const fingerprint = sha256(JSON.stringify({ plan: thePlan, roles: normalizedRoles, limits, system: systems || {} }));
+    const stateStat = await fs.lstat(statePath).catch(() => null);
+    if (stateStat && stateStat.isSymbolicLink()) throw err('ESTATE', 'state.json is a symlink; refusing to read it');
+    const existingRes = await readJsonIfExists(statePath);
+    if (existingRes.exists) {
+      const existing = existingRes.data;
+      assertStateShape(existing);
+      if (existing.fingerprint !== fingerprint) {
+        throw err('EFINGERPRINT', 'state.json fingerprint does not match this plan/roles/limits/systemPrompts; use a fresh runDir instead of reusing this one');
+      }
+      if (existing.system !== undefined && JSON.stringify(existing.system) !== JSON.stringify(systems || {})) {
+        throw err('EFINGERPRINT', 'state.json was created with different options.systemPrompts');
+      }
+      state = existing;
+      state.status = 'running';
+      resumed = true;
+      ownsState = true;
+    } else {
+      if (repairId || requireState) throw err('ESTATE', 'state.json is missing; refusing to reset the resume ledger');
+      state = {
+        version: 1,
+        runId: randomUUID(),
+        fingerprint,
+        plan: thePlan,
+        roles: normalizedRoles,
+        limits,
+        system: systems || {},
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+        status: 'running',
+        nodes: {},
+        budget: { calls: 0, inputBytes: 0, outputTokensReserved: 0 },
+      };
+      ownsState = true;
+    }
+    // Old sandbox runs keep their locked limits in the fingerprint and their
+    // cumulative usage in state, but resume with the expanded run budget.
+    if (executionId) state.executionId = executionId;
+    const budgetLimits = resumed && sandboxRunner && thePlan.tasks.some((t) => t.role === 'code') &&
+      limits.maxCalls === 32 && limits.maxTotalInputBytes === 2 * 1024 * 1024 &&
+      limits.maxTotalReservedOutputTokens === 32 * MAX_OUTPUT_TOKENS_PER_CALL
+      ? DEFAULT_LIMITS : limits;
+    const effectiveLimits = {
+      ...budgetLimits,
+      ...(Number.isSafeInteger(runtimeLimits?.currentMaxRounds) && runtimeLimits.currentMaxRounds >= 1
+        ? { maxRounds: runtimeLimits.currentMaxRounds }
+        : limits.maxRounds !== undefined ? { maxRounds: limits.maxRounds } : {}),
+      ...(Number.isSafeInteger(runtimeLimits?.currentMaxCalls) && runtimeLimits.currentMaxCalls >= 1
+        ? { maxCalls: runtimeLimits.currentMaxCalls }
+        : {}),
+      ...(Number.isSafeInteger(runtimeLimits?.currentMaxTotalInputBytes) && runtimeLimits.currentMaxTotalInputBytes >= 1
+        ? { maxTotalInputBytes: runtimeLimits.currentMaxTotalInputBytes }
+        : {}),
+      ...(Number.isSafeInteger(runtimeLimits?.currentMaxTotalReservedOutputTokens) && runtimeLimits.currentMaxTotalReservedOutputTokens >= 1
+        ? { maxTotalReservedOutputTokens: runtimeLimits.currentMaxTotalReservedOutputTokens }
+        : {}),
+    };
+    if (isPlainObject(runtimeLimits)) {
+      state.runtimeLimits = { ...runtimeLimits };
+    }
+    for (const t of thePlan.tasks) {
+      if (!Object.prototype.hasOwnProperty.call(state.nodes, t.id)) {
+        state.nodes[t.id] = {
+          status: 'pending',
+          attempts: 0,
+          repairs: 0,
+          summary: '',
+          outputs: [],
+          calls: [],
+          startedAt: null,
+          endedAt: null,
+        };
+      }
+    }
+    // keep only nodes that belong to this plan
+    for (const id of Object.keys(state.nodes)) {
+      if (!thePlan.tasks.some((t) => t.id === id)) delete state.nodes[id];
+    }
+
+    // verify completed nodes by artifact hash; never re-bill a node that is intact
+    const repaired = [];
+    for (const t of thePlan.tasks) {
+      const n = state.nodes[t.id];
+      if (n.status !== 'completed') continue;
+      let ok = n.outputs.length === t.outputs.length;
+      for (const rec of n.outputs) {
+        if (!ok) break;
+        const file = path.join(tasksRoot, t.id, rec.path);
+        try {
+          const buf = await fs.readFile(file);
+          if (sha256(buf) !== rec.sha256) ok = false;
+        } catch {
+          ok = false;
+        }
+      }
+      if (ok && n.sandboxEvidenceHash) {
+        try {
+          const evidencePath = path.join(tasksRoot, t.id, '.sandbox_evidence.json');
+          const real = await realFileInside(evidencePath, tasksRoot, 'EHASH', 'sandbox evidence');
+          ok = !(await fs.lstat(evidencePath)).isSymbolicLink() &&
+            sha256(await fs.readFile(real)) === n.sandboxEvidenceHash;
+        } catch {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        n.status = 'pending';
+        n.outputs = [];
+        n.summary = '';
+        repaired.push(t.id);
+      }
+    }
+    // a completed node is only reusable while the inputs it was built from still hash the same,
+    // workspace files included: a changed input is a fail-closed re-run, never a silent reuse
+    const inputFingerprint = async (task) => {
+      const entries = [];
+      try {
+        for (const inp of task.inputs) {
+          let real;
+          if (inp.from === 'workspace') {
+            real = await realFileInside(path.resolve(rootReal, inp.path), rootReal, 'EINPUTPATH', `workspace input "${inp.path}"`);
+          } else {
+            const dep = state.nodes[inp.task];
+            const rec = dep && Array.isArray(dep.outputs) ? dep.outputs.find((o) => o.path.toLowerCase() === inp.path.toLowerCase()) : null;
+            if (!rec) return null;
+            real = await realFileInside(path.join(tasksRoot, inp.task, rec.path), tasksRoot, 'EHASH', `artifact "${inp.task}/${inp.path}"`);
+          }
+          entries.push({ from: inp.from, task: inp.task || '', path: inp.path, sha256: sha256(await fs.readFile(real)) });
+        }
+      } catch {
+        return null;
+      }
+      return sha256(JSON.stringify(entries));
+    };
+    for (const t of thePlan.tasks) {
+      const n = state.nodes[t.id];
+      if (n.status !== 'completed') continue;
+      const digest = await inputFingerprint(t);
+      if (!digest || digest !== n.inputDigest) {
+        n.status = 'pending';
+        n.outputs = [];
+        n.summary = '';
+        repaired.push(t.id);
+      }
+    }
+    // Explicit review-driven repairs: reset only targeted nodes (and let descendants cascade below)
+    // while keeping state.budget intact so untouched completed nodes are reused with zero re-billing.
+    if (resumed && normalizedRepairs && (!repairId || state.repairId !== repairId)) {
+      for (const taskId of Object.keys(normalizedRepairs)) {
+        const n = state.nodes[taskId];
+        if (!n) throw err('EINVALIDREPAIR', `repair task "${taskId}" is not in plan`);
+        n.status = 'pending';
+        n.outputs = [];
+        n.summary = '';
+        n.endedAt = null;
+        n.repairs = 0;
+        if (!repaired.includes(taskId)) repaired.push(taskId);
+      }
+      if (repairId) state.repairId = repairId;
+    }
+    // a re-run upstream invalidates every completed descendant: new code must not ship with old docs
+    const rerun = new Set(repaired);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const t of thePlan.tasks) {
+        const n = state.nodes[t.id];
+        if (rerun.has(t.id) || n.status !== 'completed') continue;
+        if (!t.dependsOn.some((d) => rerun.has(d))) continue;
+        rerun.add(t.id);
+        repaired.push(t.id);
+        n.status = 'pending';
+        n.outputs = [];
+        n.summary = '';
+        n.endedAt = null;
+        changed = true;
+      }
+    }
+    // anything that did not finish (running / failed / blocked / cancelled) is retried,
+    // keeping attempts and repairs so the budget history stays honest
+    for (const t of thePlan.tasks) {
+      const n = state.nodes[t.id];
+      if (n.status === 'completed') continue;
+      n.status = 'pending';
+      n.endedAt = null;
+      delete n.error;
+    }
+
+    saveState = () => {
+      state.updatedAt = nowIso();
+      const snapshot = JSON.stringify(state);
+      const p = writeChain.then(async () => {
+        await atomicWriteFile(statePath, snapshot);
+      });
+      writeChain = p.then(
+        () => undefined,
+        () => undefined,
+      );
+      return p;
+    };
+    await saveState();
+
+    const byId = new Map(thePlan.tasks.map((t) => [t.id, t]));
+    const deadline = Date.now() + limits.runTimeoutMs;
+    const nodeOf = (id) => state.nodes[id];
+    let stopped = null;
+    let externalAborted = false;
+    const startedAtMs = Date.now();
+
+    const abortAll = (reason) => {
+      for (const c of activeControllers) {
+        try {
+          c.abort(reason);
+        } catch {
+          /* already aborted */
+        }
+      }
+    };
+    const onExternalAbort = () => {
+      externalAborted = true;
+      if (!stopped) stopped = { code: 'ECANCEL', message: 'run cancelled by caller' };
+      abortAll({ code: 'ECANCEL', message: 'run cancelled by caller' });
+      emit({ type: 'run-cancel', runDir: runReal });
+    };
+    if (signal) {
+      if (signal.aborted) onExternalAbort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    // the run deadline gets its own timer: waiting for the scheduler to wake up would let
+    // one long call outlive runTimeoutMs, so an in-flight call is aborted at the deadline
+    const runTimer = setTimeout(() => {
+      if (state.status !== 'running' || stopped) return;
+      stopped = { code: 'ETIMEOUT_RUN', message: `run exceeded runTimeoutMs ${limits.runTimeoutMs}` };
+      abortAll({ code: 'ETIMEOUT_RUN', message: stopped.message });
+      emit({ type: 'run-timeout', runDir: runReal });
+    }, limits.runTimeoutMs);
+    if (typeof runTimer.unref === 'function') runTimer.unref();
+
+    const reserveCall = (bytes) => {
+      if (bytes > limits.maxInputBytesPerCall) {
+        throw err('EINPUTPERCALL', `call input would be ${bytes} bytes, maxInputBytesPerCall is ${limits.maxInputBytesPerCall}`, 'call');
+      }
+      if (state.budget.calls + 1 > effectiveLimits.maxCalls) {
+        throw err('EMAXCALLS', `run would exceed maxCalls ${effectiveLimits.maxCalls}`, 'run');
+      }
+      if (state.budget.inputBytes + bytes > effectiveLimits.maxTotalInputBytes) {
+        throw err('EINPUTTOTAL', `run would exceed maxTotalInputBytes ${effectiveLimits.maxTotalInputBytes}`, 'run');
+      }
+      if (state.budget.outputTokensReserved + limits.maxOutputTokensPerCall > effectiveLimits.maxTotalReservedOutputTokens) {
+        throw err('EOUTPUTTOTAL', `run would exceed maxTotalReservedOutputTokens ${effectiveLimits.maxTotalReservedOutputTokens}`, 'run');
+      }
+      state.budget.calls += 1;
+      state.budget.inputBytes += bytes;
+      state.budget.outputTokensReserved += limits.maxOutputTokensPerCall;
+    };
+
+    const auditStage2 = (role, agentId, status, extra = {}) => {
+      const route = normalizedRoles[role] || {};
+      const norm = normalizeModelIdentity({
+        channel: route.provider === 'dsh-native' ? 'dsh-native' : route.provider,
+        provider: route.provider,
+        model: route.model,
+      });
+      return appendModelAudit(runReal, {
+        runId: manifest?.runId || path.basename(runReal),
+        stage: 2,
+        role,
+        agentId,
+        channel: norm.channel || route.provider || 'dsh-native',
+        provider: norm.provider || route.provider || '',
+        model: norm.model || route.model || '',
+        status,
+        ...extra,
+      }).catch(() => undefined);
+    };
+
+    const buildInputs = async (task) => {
+      const parts = [];
+      const digestEntries = [];
+      for (const inp of task.inputs) {
+        if (inp.from === 'workspace') {
+          const target = path.resolve(rootReal, inp.path);
+          if (!inside(rootReal, target)) throw err('EINPUTPATH', `workspace input "${inp.path}" escapes root`, 'task');
+          let real;
+          try {
+            real = await fs.realpath(target);
+          } catch {
+            throw err('EINPUTMISSING', `workspace input not found: ${inp.path}`, 'task');
+          }
+          if (!inside(rootReal, real)) throw err('EINPUTPATH', `workspace input "${inp.path}" resolves outside root`, 'task');
+          const st = await fs.stat(real);
+          if (!st.isFile()) throw err('EINPUTPATH', `workspace input is not a file: ${inp.path}`, 'task');
+          if (st.size > limits.maxInputBytesPerCall) throw err('EINPUTTOOBIG', `workspace input ${inp.path} is ${st.size} bytes`, 'task');
+          const buf = await fs.readFile(real);
+          parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
+          digestEntries.push({ from: inp.from, task: '', path: inp.path, sha256: sha256(buf) });
+        } else {
+          const dep = nodeOf(inp.task);
+          if (!dep || dep.status !== 'completed') throw err('EDEP', `dependency "${inp.task}" is not completed`, 'task');
+          const rec = dep.outputs.find((o) => o.path.toLowerCase() === inp.path.toLowerCase());
+          if (!rec) throw err('EDEP', `dependency "${inp.task}" has no output "${inp.path}"`, 'task');
+          const file = await realFileInside(path.join(tasksRoot, inp.task, rec.path), tasksRoot, 'EHASH', `dependency artifact "${inp.task}/${rec.path}"`);
+          const buf = await fs.readFile(file);
+          const actualHash = sha256(buf);
+          if (actualHash !== rec.sha256) throw err('EHASH', `dependency artifact changed on disk: ${inp.task}/${rec.path}`, 'task');
+          parts.push({ label: `task:${inp.task}:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
+          digestEntries.push({ from: inp.from, task: inp.task, path: inp.path, sha256: actualHash });
+        }
+      }
+      return { parts, inputDigest: sha256(JSON.stringify(digestEntries)) };
+    };
+
+    const getRepairFeedback = (id) => normalizedRepairs && Object.hasOwn(normalizedRepairs, id)
+      ? normalizedRepairs[id] : undefined;
+    const buildPrompt = (task, parts) => buildTaskPrompt(thePlan.name, task, parts, getRepairFeedback(task.id));
+
+    const callModel = async (task, system, prompt, attempt) => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw err('ETIMEOUT_RUN', `run exceeded runTimeoutMs ${limits.runTimeoutMs}`);
+      // whichever limit comes first wins, and the reason is reported honestly
+      const boundedByRun = remaining <= limits.callTimeoutMs;
+      const callMs = Math.max(1, Math.min(limits.callTimeoutMs, remaining));
+      const controller = new AbortController();
+      activeControllers.add(controller);
+      let abortReason = null;
+      const abort = (reason) => {
+        if (!abortReason) abortReason = reason;
+        try {
+          controller.abort(reason);
+        } catch {
+          /* ignore */
+        }
+      };
+      const timer = setTimeout(
+        () =>
+          abort(
+            boundedByRun
+              ? { code: 'ETIMEOUT_RUN', message: `run exceeded runTimeoutMs ${limits.runTimeoutMs} while a call was in flight` }
+              : { code: 'ETIMEOUT_CALL', message: `call exceeded callTimeoutMs ${limits.callTimeoutMs}` },
+          ),
+        callMs,
+      );
+      const onExternal = () => abort({ code: 'ECANCEL', message: 'run cancelled by caller' });
+      if (signal) signal.addEventListener('abort', onExternal);
+      const aborted = new Promise((_, reject) => {
+        const fire = () => reject(abortReason || controller.signal.reason || { code: 'ECANCEL', message: 'aborted' });
+        if (controller.signal.aborted) fire();
+        else controller.signal.addEventListener('abort', fire, { once: true });
+      });
+      aborted.catch(() => undefined);
+      try {
+        try {
+          assertModelAllowedForStage({
+            stage: 2,
+            role: task.role,
+            resolvedModel: normalizedRoles[task.role],
+            manifest,
+          });
+        } catch (lockErr) {
+          if (lockErr?.code === 'EPLANNERLOCKED') {
+            await auditStage2(task.role, task.id, 'blocked', { errorCode: 'EPLANNERLOCKED' });
+          }
+          throw lockErr;
+        }
+        await auditStage2(task.role, task.id, 'started');
+        const call = Promise.resolve().then(() =>
+          generate({
+            role: task.role,
+            provider: normalizedRoles[task.role].provider,
+            model: normalizedRoles[task.role].model,
+            system,
+            prompt,
+            maxTokens: limits.maxOutputTokensPerCall,
+            signal: controller.signal,
+            manifest,
+            stage: 2,
+            runDir: runReal,
+            agentId: task.id,
+          }),
+        );
+        const res = await Promise.race([call, aborted]);
+        await auditStage2(task.role, task.id, 'completed');
+        return res;
+      } catch (e) {
+        if (e?.code !== 'EPLANNERLOCKED') {
+          await auditStage2(task.role, task.id, 'failed', { errorCode: e?.code || abortReason?.code || 'EGENERATE' });
+        }
+        if (abortReason) throw err(abortReason.code, abortReason.message);
+        if (e && typeof e.code === 'string' && e.code) throw err(e.code, String(e.message || e));
+        throw err('EGENERATE', String(e && e.message ? e.message : e));
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onExternal);
+        activeControllers.delete(controller);
+      }
+    };
+
+    const writeArtifacts = async (task, files) => {
+      const taskDir = await ensureDirChain(path.join(tasksRoot, task.id), tasksRoot, 'EACCEPT');
+      const written = [];
+      for (const o of task.outputs) {
+        const f = files.get(o.path.toLowerCase());
+        const dest = path.join(taskDir, o.path);
+        if (!inside(taskDir, dest) || path.relative(taskDir, dest) === '') throw accept(`output path "${o.path}" escapes the task directory`);
+        // verify every existing level, including any symlinked subdirectory in tasks/<id>/
+        const dirReal = await ensureDirChain(path.dirname(dest), taskDir, 'EACCEPT');
+        const destFinal = path.join(dirReal, path.basename(dest));
+        const prev = await fs.lstat(destFinal).catch(() => null);
+        if (prev && prev.isSymbolicLink()) throw accept(`output "${o.path}" would be written through an existing symlink`);
+        if (prev && prev.isDirectory()) throw accept(`output "${o.path}" would overwrite a directory`);
+        const buf = Buffer.from(f.content, 'utf8');
+        await atomicWriteFile(destFinal, buf);
+        if (!(await fs.lstat(destFinal)).isFile()) throw accept(`output "${o.path}" is not a regular file after writing`);
+        written.push({ path: o.path, format: o.format, bytes: buf.length, sha256: sha256(buf) });
+      }
+      return written;
+    };
+
+    const persistedCompleted = new Set(
+      thePlan.tasks.filter((t) => nodeOf(t.id).status === 'completed').map((t) => t.id)
+    );
+
+    const execTask = async (task) => {
+      const node = nodeOf(task.id);
+      node.status = 'running';
+      node.startedAt = nowIso();
+      delete node.error;
+      delete node.sandboxEvidenceHash;
+      emit({ type: 'task-start', taskId: task.id });
+      try {
+        const { parts, inputDigest } = await buildInputs(task);
+        const inputsChanged = node.inputDigest !== undefined && node.inputDigest !== inputDigest;
+        const repairFeedback = getRepairFeedback(task.id);
+        const baseTexts = new Map();
+        for (const p of parts) {
+          if (p.label.startsWith('workspace:')) {
+            baseTexts.set(p.label.slice('workspace:'.length).toLowerCase(), p.text);
+          }
+        }
+
+        const runSubStep = async (subTask, subParts, stepTag) => {
+          let prompt = buildPrompt(subTask, subParts);
+          for (;;) {
+            if (stopped || signal?.aborted) {
+              throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before call');
+            }
+            const system = systems && systems[subTask.role] ? systems[subTask.role] : ROLE_SYSTEM[subTask.role];
+            const bytes = Buffer.byteLength(system, 'utf8') + Buffer.byteLength(prompt, 'utf8');
+            reserveCall(bytes); // throws before any counter changes
+            node.attempts += 1;
+            const attempt = node.attempts;
+            await saveState(); // calls/bytes/reservation/attempt persisted before generate
+            if (stopped || signal?.aborted) {
+              throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before model invocation');
+            }
+            emit({ type: 'call-start', taskId: task.id, attempt, bytes, step: stepTag });
+            const raw = await callModel(subTask, system, prompt, attempt);
+            const text = raw && typeof raw.text === 'string' ? raw.text : '';
+            const taskDir = await ensureDirChain(path.join(tasksRoot, task.id), tasksRoot, 'ERUNDIR');
+            await fs.writeFile(path.join(taskDir, `raw-${attempt}.txt`), text);
+            if (!Array.isArray(node.calls)) node.calls = [];
+            const finishReason = raw && typeof raw.finishReason === 'string' ? raw.finishReason : null;
+            node.calls.push({
+              attempt,
+              role: subTask.role,
+              provider: normalizedRoles[subTask.role].provider,
+              model: normalizedRoles[subTask.role].model,
+              at: nowIso(),
+              inputBytes: bytes,
+              maxTokens: limits.maxOutputTokensPerCall,
+              finishReason,
+              usage: persistableUsage(raw && raw.usage),
+            });
+            if (finishReason === 'length') {
+              throw err(
+                'ETRUNCATED',
+                `model output truncated at maxOutputTokensPerCall (${limits.maxOutputTokensPerCall}); split this task into smaller nodes instead of retrying`
+              );
+            }
+            let parsed = null;
+            let rejection = null;
+            try {
+              parsed = await validateResponse(text, subTask, limits, baseTexts);
+            } catch (e) {
+              rejection = e;
+            }
+            if (rejection) {
+              node.error = { code: 'EACCEPT', message: rejection.message };
+              if (node.repairs < limits.maxRepairs) {
+                node.repairs += 1;
+                prompt =
+                  prompt +
+                  '\n\nREPAIR NOTE (the previous reply was rejected; fix it):\n' +
+                  rejection.message +
+                  '\nReturn the corrected JSON object only.';
+                await saveState();
+                emit({ type: 'task-repair', taskId: task.id, reason: rejection.message });
+                continue;
+              }
+              throw rejection;
+            }
+            return parsed;
+          }
+        };
+
+        // Auto per-file fan-out inside Stage 2 when a code task declares > 2 files,
+        // with per-file disk checkpoints so resume reuses already-accepted files.
+        const runIsolated = nativeRunner?.(task) || (task.role === 'code' ? sandboxRunner : null);
+        if (runIsolated) {
+          if (task.outputs.some((o) => o.path.split('/')[0].toLowerCase() === '.sandbox_evidence.json')) {
+            throw accept('.sandbox_evidence.json is reserved for host test evidence');
+          }
+          const controller = new AbortController();
+          activeControllers.add(controller);
+          try {
+            if (stopped || signal?.aborted) throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled');
+            const route = normalizedRoles[task.role];
+            try {
+              assertModelAllowedForStage({
+                stage: 2,
+                role: task.role,
+                resolvedModel: route,
+                manifest,
+              });
+            } catch (lockErr) {
+              if (lockErr?.code === 'EPLANNERLOCKED') {
+                await auditStage2(task.role, task.id, 'blocked', { errorCode: 'EPLANNERLOCKED' });
+              }
+              throw lockErr;
+            }
+            const parsed = await runIsolated({
+              task, planName: thePlan.name, rootReal, runDir: runReal, parts, baseTexts,
+              limits: { ...limits, ...effectiveLimits },
+              manifest,
+              isResume: resumed, reuseSandbox: resumed, inputsChanged,
+              repairFeedback,
+              repairId: repairFeedback ? repairId : undefined,
+              signal: controller.signal,
+              onStep: async (step) => {
+                if (controller.signal.aborted) throw controller.signal.reason;
+                if (step.type === 'call-start') {
+                  try {
+                    assertModelAllowedForStage({ stage: 2, role: task.role, resolvedModel: route, manifest });
+                  } catch (lockErr) {
+                    if (lockErr?.code === 'EPLANNERLOCKED') {
+                      await auditStage2(task.role, task.id, 'blocked', { errorCode: 'EPLANNERLOCKED' });
+                    }
+                    throw lockErr;
+                  }
+                  if (!step.accounted) reserveCall(step.inputBytes);
+                  node.inputDigest = inputDigest;
+                  node.attempts += 1;
+                  await saveState();
+                  await auditStage2(task.role, task.id, 'started');
+                } else if (step.type === 'call-end') {
+                  node.calls ??= [];
+                  node.calls.push({
+                    attempt: node.attempts, role: task.role, ...route, at: nowIso(),
+                    inputBytes: step.inputBytes, maxTokens: step.maxTokens,
+                    finishReason: step.finishReason, usage: persistableUsage(step.usage),
+                  });
+                  await auditStage2(task.role, task.id, 'completed');
+                }
+                emit({ ...step, type: `sandbox-${step.type}`, taskId: task.id });
+              },
+            });
+            if (controller.signal.aborted) throw controller.signal.reason;
+            node.outputs = await writeArtifacts(task, parsed.files);
+            const taskDir = path.join(tasksRoot, task.id);
+            const evidence = JSON.stringify({ testLogs: parsed.testLogs, diffSummary: parsed.diffSummary, calls: parsed.calls }, null, 2);
+            await atomicWriteFile(path.join(taskDir, '.sandbox_evidence.json'), evidence);
+            node.sandboxEvidenceHash = sha256(evidence);
+            node.summary = truncate(parsed.summary, 400);
+            delete node.partialOutputs;
+            delete node.partialInputDigest;
+          } finally {
+            activeControllers.delete(controller);
+          }
+        } else if (task.role === 'code' && task.outputs.length > AUTO_SPLIT_CODE_THRESHOLD) {
+          const allFiles = new Map();
+          const summaries = [];
+          const rollingParts = [...parts];
+          let cumulativeArtifactBytes = 0;
+          const prevPartial = Array.isArray(node.partialOutputs) ? node.partialOutputs : [];
+          const nextPartial = [];
+
+          // Reuse contiguous verified prefix from previous attempt if inputDigest matches
+          const taskDir = await ensureDirChain(path.join(tasksRoot, task.id), tasksRoot, 'EACCEPT');
+          let reuseCount = 0;
+          if (node.partialInputDigest === inputDigest && prevPartial.length > 0) {
+            for (let fi = 0; fi < task.outputs.length && fi < prevPartial.length; fi++) {
+              const outSpec = task.outputs[fi];
+              const rec = prevPartial[fi];
+              if (!rec || rec.path?.toLowerCase() !== outSpec.path.toLowerCase()) break;
+              try {
+                const fAbs = await realFileInside(path.join(taskDir, outSpec.path), taskDir, 'EHASH', outSpec.path);
+                const buf = await fs.readFile(fAbs);
+                if (sha256(buf) !== rec.sha256) break;
+                const content = buf.toString('utf8');
+                cumulativeArtifactBytes += buf.length;
+                allFiles.set(outSpec.path.toLowerCase(), { content, bytes: buf.length, path: outSpec.path });
+                nextPartial.push(rec);
+                if (rec.summary) summaries.push(rec.summary);
+                rollingParts.push({ label: `generated:${outSpec.path}`, text: content });
+                reuseCount += 1;
+              } catch {
+                break;
+              }
+            }
+          }
+
+          node.partialInputDigest = inputDigest;
+          for (let fi = reuseCount; fi < task.outputs.length; fi++) {
+            const outSpec = task.outputs[fi];
+            const subTask = {
+              ...task,
+              instruction:
+                `${task.instruction}\n\n[AUTO PER-FILE STEP ${fi + 1}/${task.outputs.length}] ` +
+                `Generate ONLY the file "${outSpec.path}" in this step. ` +
+                `Any previously generated files from this task are included in INPUTS as generated:<path> for exact interface consistency.`,
+              outputs: [outSpec],
+            };
+            // Keep rollingParts within maxInputBytesPerCall budget by trimming oldest generated context if needed
+            const systemStr = systems && systems[subTask.role] ? systems[subTask.role] : ROLE_SYSTEM[subTask.role];
+            const stepParts = [...rollingParts];
+            while (
+              stepParts.length > parts.length &&
+              Buffer.byteLength(systemStr + buildPrompt(subTask, stepParts), 'utf8') > limits.maxInputBytesPerCall
+            ) {
+              stepParts.splice(parts.length, 1);
+            }
+            const parsed = await runSubStep(subTask, stepParts, `${fi + 1}/${task.outputs.length}`);
+            const fEntry = parsed.files.get(outSpec.path.toLowerCase());
+            cumulativeArtifactBytes += fEntry.bytes;
+            if (cumulativeArtifactBytes > limits.maxTaskArtifactBytes) {
+              throw accept(
+                `task artifacts total ${cumulativeArtifactBytes} bytes, maxTaskArtifactBytes is ${limits.maxTaskArtifactBytes}`
+              );
+            }
+            const writtenOne = await writeArtifacts({ ...task, outputs: [outSpec] }, parsed.files);
+            const recOne = { ...writtenOne[0], summary: parsed.summary ? `${path.basename(outSpec.path)}: ${parsed.summary}` : '' };
+            nextPartial.push(recOne);
+            node.partialOutputs = [...nextPartial];
+            await saveState();
+            allFiles.set(outSpec.path.toLowerCase(), fEntry);
+            if (recOne.summary) summaries.push(recOne.summary);
+            rollingParts.push({ label: `generated:${outSpec.path}`, text: fEntry.content });
+          }
+          node.outputs = nextPartial.map(({ path: p, format, bytes, sha256: h }) => ({ path: p, format, bytes, sha256: h }));
+          delete node.partialOutputs;
+          delete node.partialInputDigest;
+          node.summary = truncate(summaries.join(' | '), 400);
+        } else {
+          const parsed = await runSubStep(task, parts, '1/1');
+          const outputs = await writeArtifacts(task, parsed.files);
+          node.outputs = outputs;
+          node.summary = parsed.summary;
+        }
+        node.inputDigest = inputDigest;
+        node.status = 'completed';
+        node.endedAt = nowIso();
+        delete node.error;
+        await saveState(); // artifacts are on disk and hashed before downstream is scheduled
+        persistedCompleted.add(task.id);
+        emit({ type: 'task-done', taskId: task.id, outputs: node.outputs.map((o) => o.path) });
+        return;
+      } catch (e) {
+        const code = typeof e.code === 'string' && e.code ? e.code : 'EUNKNOWN';
+        node.status = code === 'ECANCEL' ? 'cancelled' : code === 'EPAUSED' ? 'paused' : 'failed';
+        node.error = { code, message: String(e.message || e) };
+        node.endedAt = nowIso();
+        if (code === 'EPAUSED' && ['run-hard-limit', 'planner-pause'].includes(e.message)) {
+          if (!stopped) stopped = { code, message: node.error.message };
+        } else if (code === 'EMAXCALLS' || code === 'EINPUTTOTAL' || code === 'EOUTPUTTOTAL') {
+          // Stop scheduling new work, but let already-billed in-flight sibling calls finish cleanly
+          if (!stopped) stopped = { code, message: node.error.message };
+        } else if (code === 'ETIMEOUT_RUN' || code === 'ECANCEL') {
+          if (!stopped) stopped = { code, message: node.error.message };
+          abortAll({ code, message: node.error.message });
+        }
+        await saveState().catch(() => undefined);
+        emit({ type: 'task-failed', taskId: task.id, code, message: node.error.message });
+      }
+    };
+
+    const isReady = (task) => {
+      const n = nodeOf(task.id);
+      if (n.status !== 'pending') return false;
+      return task.dependsOn.every((d) => persistedCompleted.has(d) && nodeOf(d).status === 'completed');
+    };
+
+    const inflight = new Map();
+    for (;;) {
+      if (!stopped) {
+        if (Date.now() > deadline) {
+          stopped = { code: 'ETIMEOUT_RUN', message: `run exceeded runTimeoutMs ${limits.runTimeoutMs}` };
+          abortAll({ code: 'ETIMEOUT_RUN', message: stopped.message });
+        }
+      }
+      if (!stopped) {
+        for (const t of thePlan.tasks) {
+          if (inflight.size >= limits.concurrency) break;
+          if (!isReady(t)) continue;
+          const p = execTask(t).then(() => inflight.delete(t.id));
+          inflight.set(t.id, p);
+        }
+      }
+      if (inflight.size === 0) break;
+      await Promise.race([...inflight.values()]);
+    }
+
+    // settle nodes that never ran
+    for (const t of thePlan.tasks) {
+      const n = nodeOf(t.id);
+      if (n.status === 'completed' || n.status === 'paused' || n.status === 'failed' || n.status === 'cancelled') continue;
+      const badDep = t.dependsOn.find((d) => nodeOf(d).status !== 'completed');
+      n.status = stopped && stopped.code === 'ECANCEL' ? 'cancelled' : 'blocked';
+      n.error = {
+        code: badDep ? 'EDEPFAILED' : (stopped ? stopped.code : 'EUNSCHEDULED'),
+        message: badDep ? `dependency "${badDep}" did not complete` : 'not scheduled because the run stopped',
+      };
+      n.endedAt = nowIso();
+    }
+
+    const allCompleted = thePlan.tasks.every((t) => nodeOf(t.id).status === 'completed');
+    const statuses = thePlan.tasks.map((t) => nodeOf(t.id).status);
+    const status = allCompleted ? 'completed'
+      : externalAborted || stopped?.code === 'ECANCEL' ? 'cancelled'
+      : (!stopped || stopped.code === 'EPAUSED') && statuses.includes('paused') && !statuses.includes('failed') ? 'paused' : 'failed';
+    state.status = status;
+    state.finishedAt = nowIso();
+    await saveState();
+
+    const badIds = thePlan.tasks.filter((t) => nodeOf(t.id).status !== 'completed').map((t) => `${t.id}=${nodeOf(t.id).status}`);
+    const overallSummary =
+      status === 'completed'
+        ? `all ${thePlan.tasks.length} tasks completed`
+        : `${thePlan.tasks.length - badIds.length}/${thePlan.tasks.length} tasks completed` +
+          (badIds.length ? `; not completed: ${badIds.join(', ')}` : '') +
+          (stopped ? `; stop=${stopped.code}` : '');
+
+    const result = {
+      runId: state.runId,
+      runDir: runReal,
+      status,
+      ok: status === 'completed',
+      summary: truncate(overallSummary, 240),
+      resumed,
+      startedAt: new Date(startedAtMs).toISOString(),
+      finishedAt: state.finishedAt,
+      fingerprint,
+      nodes: thePlan.tasks.map((t) => {
+        const n = nodeOf(t.id);
+        const item = {
+          id: t.id,
+          role: t.role,
+          status: n.status,
+          summary: n.summary || '',
+          outputs: n.outputs.map((o) => ({ path: o.path, sha256: o.sha256, bytes: o.bytes })),
+          attempts: n.attempts,
+          repairs: n.repairs,
+        };
+        if (n.error) item.error = { code: n.error.code, message: truncate(n.error.message, 200) };
+        return item;
+      }),
+      usage: {
+        calls: state.budget.calls,
+        inputBytes: state.budget.inputBytes,
+        outputTokensReserved: state.budget.outputTokensReserved,
+      },
+      limits: {
+        maxCalls: effectiveLimits.maxCalls,
+        maxTotalInputBytes: effectiveLimits.maxTotalInputBytes,
+        maxTotalReservedOutputTokens: effectiveLimits.maxTotalReservedOutputTokens,
+        ...(effectiveLimits.maxRounds !== undefined ? { maxRounds: effectiveLimits.maxRounds } : {}),
+      },
+    };
+    if (stopped) result.stop = { code: stopped.code, message: truncate(stopped.message, 200) };
+    if (repaired.length) result.repaired = repaired;
+    return fitSummary(result, limits.maxSummaryChars);
+  } catch (e) {
+    // A rejected runPlan must not leave state.json claiming "running".
+    const code = typeof e.code === 'string' && e.code ? e.code : 'EUNKNOWN';
+    const message = String(e.message || e);
+    if (ownsState && state) {
+      state.status = 'failed';
+      state.error = { code, message };
+      state.finishedAt = nowIso();
+      if (saveState) {
+        try {
+          await saveState();
+        } catch {
+          /* keep the original error */
+        }
+      }
+    } else {
+      try {
+        await fs.writeFile(path.join(runReal, 'failure.json'), JSON.stringify({ at: nowIso(), code, message }));
+      } catch {
+        /* diagnostics only */
+      }
+    }
+    throw e;
+  } finally {
+    try {
+      if (lockHandle) await lockHandle.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await fs.unlink(lockPath);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ---------------------------------------------------------------- parent-facing summary
+
+function fitSummary(result, maxChars) {
+  const build = (cap, stripErrors) => ({
+    ...result,
+    nodes: result.nodes.map((n) => {
+      const item = { ...n, summary: truncate(n.summary, cap) };
+      if (stripErrors) {
+        if (item.error) item.error = { code: item.error.code };
+        item.outputs = item.outputs.map((o) => o.path);
+      }
+      return item;
+    }),
+  });
+  const candidates = [
+    () => build(200, false),
+    () => build(120, false),
+    () => build(48, false),
+    () => build(0, false),
+    () => build(0, true),
+    () => ({
+      runId: result.runId,
+      runDir: result.runDir,
+      status: result.status,
+      ok: result.ok,
+      nodes: result.nodes.map((n) => ({ id: n.id, status: n.status, summary: '' })),
+      usage: result.usage,
+    }),
+    () => ({ status: result.status, ok: result.ok, usage: result.usage, nodes: result.nodes.length }),
+    () => ({ status: result.status, ok: result.ok }),
+  ];
+  for (const make of candidates) {
+    const cand = make();
+    if (JSON.stringify(cand).length <= maxChars) return cand;
+  }
+  return { status: result.status, ok: result.ok };
+}
