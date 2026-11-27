@@ -214,6 +214,21 @@ function createDomFactory(docState) {
       attributes,
       dataset,
       style,
+      get classList() {
+        const split = () => String(el.className || '').split(/\s+/).filter(Boolean);
+        const join = (arr) => { el.className = arr.join(' '); };
+        return {
+          add(...tokens) { const s = new Set(split()); for (const t of tokens) if (t) s.add(t); join([...s]); },
+          remove(...tokens) { const s = new Set(split()); for (const t of tokens) s.delete(t); join([...s]); },
+          contains(t) { return split().includes(t); },
+          toggle(t, force) {
+            const want = force === undefined ? !split().includes(t) : Boolean(force);
+            if (want) this.add(t); else this.remove(t);
+            return want;
+          },
+          get length() { return split().length; },
+        };
+      },
       shadowRoot: null,
       scrollTop: 0,
       scrollHeight: 0,

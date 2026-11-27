@@ -2,7 +2,7 @@
 
 > 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的多模型**四阶段编队工作流**插件：在会话内对齐需求、锁定 DAG 计划，再经隔离执行、独立审查、报告暂存与人工写回交付。模型负责生成计划与产物，宿主负责预算、路径围栏、审查闸门与审计。
 
-![version](https://img.shields.io/badge/version-2.0.4-blue)
+![version](https://img.shields.io/badge/version-2.0.5-blue)
 ![dsh](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5%20%3C0.3.0-green)
 ![node](https://img.shields.io/badge/node-%E2%89%A520-yellowgreen)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
@@ -161,6 +161,7 @@ Windows 无法创建符号链接时，相关安全夹具仅在真实 `EPERM` 能
 
 | 版本 | 变更 |
 | --- | --- |
+| **2.0.5** | 修复控制台「主控监视模型 / 档位 / 模块化 Stage」下拉框保存后回退默认值的问题：这些控件用 `data-bind` 渲染却按 `id` 绑定监听器，导致 change 从未生效；改为与其它角色一致的 `data-bind` 绑定，并补充回归测试。 |
 | **2.0.4** | 模型额度保护与规划 agent 锁拆分为独立策略：Stage 2–4 保留 Astra / Opus；新增 `lockPlannerAgent` / `supervisorMode` 与 `formation_supervise`，支持原规划 agent 锁内兼任监视（暂停 / 续跑 / 延展 / 解阻），不改已锁 DAG。 |
 | **2.0.3** | 修复 Stage 2 预算误判（零调用即 `task-hard-limit`）与恢复后 `maxTokens` 回落到适配器默认值导致的 `EOUTPUTCAP`；原生子代理按角色收敛可见工具；预算暂停记录触发指标。 |
 | **2.0.2** | 移除锁计划后冻结根会话的 `agent/pre-step` planner-lock 钩子，保留执行角色的模型绑定校验。 |

@@ -3110,24 +3110,30 @@ export function mountFormationConsole(rootEl, bridge, options = {}) {
       state.dashReportTask = e.target.value;
     });
 
-    $('sup-ch')?.addEventListener('change', (e) => {
-      state.supervisor.channel = e.target.value;
-      state.settingsDirty = true;
-      render();
-    });
-    $('sup-model')?.addEventListener('change', (e) => {
-      if (e.target.value === CUSTOM_SENTINEL) {
-        state.customInputMode.supervisor = true;
+    rootEl.querySelectorAll('[data-bind="sup-ch"]').forEach((el) => {
+      el.addEventListener('change', () => {
+        state.supervisor.channel = el.value;
+        state.settingsDirty = true;
         render();
-        return;
-      }
-      state.supervisor.model = e.target.value;
-      state.settingsDirty = true;
-      render();
+      });
     });
-    $('sup-model-input')?.addEventListener('input', (e) => {
-      state.supervisor.model = e.target.value;
-      markSettingsDirty();
+    rootEl.querySelectorAll('[data-bind="sup-model"]').forEach((el) => {
+      el.addEventListener('change', () => {
+        if (el.value === CUSTOM_SENTINEL) {
+          state.customInputMode.supervisor = true;
+          render();
+          return;
+        }
+        state.supervisor.model = el.value;
+        state.settingsDirty = true;
+        render();
+      });
+    });
+    rootEl.querySelectorAll('[data-bind="sup-model-input"]').forEach((el) => {
+      el.addEventListener('input', () => {
+        state.supervisor.model = el.value;
+        markSettingsDirty();
+      });
     });
     rootEl.querySelectorAll('[data-action="sup-back-to-select"]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -3135,13 +3141,17 @@ export function mountFormationConsole(rootEl, bridge, options = {}) {
         render();
       });
     });
-    $('default-tier')?.addEventListener('change', (e) => {
-      state.defaultTier = e.target.value;
-      markSettingsDirty();
+    rootEl.querySelectorAll('[data-bind="default-tier"]').forEach((el) => {
+      el.addEventListener('change', () => {
+        state.defaultTier = el.value;
+        markSettingsDirty();
+      });
     });
-    $('enabled-stages')?.addEventListener('change', (e) => {
-      state.enabledStages = e.target.value;
-      markSettingsDirty();
+    rootEl.querySelectorAll('[data-bind="enabled-stages"]').forEach((el) => {
+      el.addEventListener('change', () => {
+        state.enabledStages = el.value;
+        markSettingsDirty();
+      });
     });
 
     rootEl.querySelectorAll('[data-lane-open]').forEach((btn) => {

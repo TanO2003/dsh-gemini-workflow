@@ -338,3 +338,54 @@ test('T1-EF12-UI-FOCUS: console renders live topology, lanes, blackboard, monito
   assert.equal(counts.intervals, 0, 'Expected no leftover intervals');
   assert.equal(counts.eventSources, 0, 'Expected no leftover EventSource connections');
 });
+
+test('T1-EF12-SUPERVISOR-SAVE: changing the supervisor model persists the selected value (data-bind wiring)', async () => {
+  const host = createStubHost();
+  const client = await createClientVmHarness({
+    host,
+    initialSessionId: SESSION_ID,
+    sessions: [{ id: SESSION_ID, cwd: WORKSPACE }],
+    ...(CLIENT_BUNDLE_OVERRIDE ? { clientPath: CLIENT_BUNDLE_OVERRIDE } : {}),
+  });
+  try {
+    await client.mountSlot('settings.section', SESSION_ID);
+    await sleep(60);
+
+    // The supervisor select is rendered with data-bind (no id). It must react to change.
+    const supSelect = client.querySelector('[data-bind="sup-model"]');
+    assert.ok(supSelect, 'Expected the supervisor model select');
+    const target = 'dsh-native/glm-5.3'; // present in dshModels, distinct from the loaded preset
+    assert.notEqual(supSelect.value, target, 'Fixture must start on a different supervisor model');
+    supSelect.value = target;
+    supSelect.dispatchEvent({ type: 'change', target: supSelect });
+    await sleep(40);
+
+    const saveButton = client
+      .getSettingsControls()
+      .buttons.find((button) => /save|保存/i.test(`${button.textContent} ${button.id}`));
+    assert.ok(saveButton, 'Expected Save settings button');
+    saveButton.click();
+    await sleep(150);
+
+    const saveCall = host.calls.find((call) => call.body?.name === 'formation_settings_save');
+    assert.ok(saveCall, 'Expected a settings save call');
+    assert.equal(
+      saveCall.body.arguments.supervisor.model,
+      target,
+      'Supervisor selection must be sent on save, not reverted to the loaded default'
+    );
+
+    // Tier / stage selects share the same data-bind wiring and must also persist edits.
+    const tierSelect = client.querySelector('[data-bind="default-tier"]');
+    assert.ok(tierSelect, 'Expected the default tier select');
+    tierSelect.value = 'compact';
+    tierSelect.dispatchEvent({ type: 'change', target: tierSelect });
+    await sleep(40);
+    saveButton.click();
+    await sleep(150);
+    const tierCall = [...host.calls].reverse().find((call) => call.body?.name === 'formation_settings_save');
+    assert.equal(tierCall.body.arguments.defaultTier, 'compact', 'Tier selection must persist on save');
+  } finally {
+    client.dispose();
+  }
+});
