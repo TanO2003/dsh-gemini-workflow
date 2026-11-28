@@ -17,9 +17,9 @@ test('T1-EF5-01: Stage 1 compact tier enforces documented compact round and IO b
     });
     assert.equal(locked.tier, 'compact');
     assert.equal(locked.limits.maxInputBytesPerCall, 131072);
-    assert.equal(locked.limits.maxTotalInputBytes, 524288);
+    assert.equal(locked.limits.maxTotalInputBytes, 1024 * 1024);
     assert.equal(locked.limits.maxOutputTokensPerCall, 4096);
-    assert.equal(locked.limits.maxTotalReservedOutputTokens, 32768);
+    assert.equal(locked.limits.maxTotalReservedOutputTokens, 65536);
     assert.equal(locked.limits.concurrency, 2);
     assert.equal(locked.runtimeLimits.currentMaxRounds, 12);
     assert.equal(locked.runtimeLimits.currentMaxCalls, 16);

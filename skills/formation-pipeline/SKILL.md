@@ -22,8 +22,8 @@ description: 通过 Gemini Workflow 规划、锁定并推进多模型科研编�
   用户确认后，主会话调用 formation_plan_lock
     -> plan.name 必须使用清晰可读的中文任务名（如“商飞1124报告修订与排队建模”），禁止仅用英文缩写或代号
     -> 严格校验 JSON DAG 计划 + 输入/输出白名单 + 报告路径白名单（workspaceRoot 省略时自动取当前会话工作区）
-    -> 按预算拆粒度：节点 <= 12，单次输入 <= 384 KB，总输入 <= 256 MB，单产物 <= 128 KB。
-       （锁计划时自动预检工作区输入文件大小；大文档先用 docx_index.py 转薄索引或切片，严禁整份塞进 inputs）
+    -> 【锁前必做】按下方「规划模型：估算并选择档位」估算工作量，向用户说明建议档位及理由；锁计划时显式填写 tier、tierReason、workloadEstimate。
+    -> 按所选档位拆节点、控制输入和产物大小。锁计划时会预检工作区输入；大文档先用 docx_index.py 转薄索引或切片，不整份塞进 inputs。
     -> 职责解耦与防连坐：Stage 2 专注代码、数据计算、绘图脚本与 Word 排版脚本，正式中文报告正文默认留到 Stage 4 撰写；若确需 Stage 2 产初稿，严禁把 `code` 排版脚本挂在 `write` 节点下游（脚本应通过 CLI 参数读取文本），防止改两行文字导致下游代码节点连坐重跑
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
     -> DSH `ToolGuard` 立即激活：锁定业务源码与最终报告路径，拦截 write/edit/apply_patch/str_replace_editor/bash/pwsh/terminal/run_code 越权写入
@@ -34,7 +34,7 @@ description: 通过 Gemini Workflow 规划、锁定并推进多模型科研编�
 [Stage 2: 隔离执行]
   在 Formation Console 点击「启动 Stage 2 执行」
     -> 路由按「渠道与模型」配置执行。模型返回结构化产物，由 DSH 宿主校验并落盘。
-    -> 并发 <= 4，产物仅写 .formation/runs/<runId>/tasks/<id>/；内置 Python AST 语法与中文硬红线零 token 前置快检
+    -> 并发遵守所选档位上限，产物仅写 .formation/runs/<runId>/tasks/<id>/；内置 Python AST 语法与中文硬红线零 token 前置快检
     -> 暂停后可从已完成节点继续执行。
     -> 全部完成 -> stage=EXECUTED
           │
@@ -63,14 +63,29 @@ description: 通过 Gemini Workflow 规划、锁定并推进多模型科研编�
   3) 最后解锁收尾：确认最终报告路径、质检结果与业务代码合并全部通过后，最后一步才调用 formation_close(runId) 归档 active_run.json 并恢复工作区常态权限。
 ```
 
+## 规划模型：估算并选择档位
+
+**每次锁计划前都要估算，即使任务看起来很简单。** 不按任务标题、文件数或控制台默认值直接选档：一个节点也可能需要多次读文件、调用工具、验证与重试。
+
+1. **逐节点估算，再汇总。** 估计节点数、最重单节点的请求轮次、整轮请求次数、最大单次与累计输入字节，以及最大单产物和单节点总产物大小。输入按 UTF‑8 字节估计，把指令、工作区输入、依赖产物和原生执行后续请求反复带入的上下文算进去。请求数包括工具使用后的下一次模型请求、验证与可能的重试，不等于节点数。给这些估算留出余量，尤其是循环或输入大小不确定时。
+2. **选能留出余量的最小档。** 用下表逐项对照。累计输出预留按「预计请求数 × 该档单次输出预留」估算，不按预计实际生成的字数算；单次请求也必须能在该档输出上限内完成。若任一维度已接近或超过上限，就升档，或先切薄输入、缩小节点的输入产出范围后重估。最高档仍放不下时，先和用户确认如何分批，不要省略档位来绕开限制。
+3. **说明理由并写入计划。** 锁前给用户一句话说明建议档位和决定它的主要预算；在 `plan` 明写 `tier`、`tierReason` 和 `workloadEstimate`。估算可以用扁平对象，例如 `{"nodes":3,"estimatedCalls":21,"maxRoundsPerTask":9,"maxInputBytesPerCall":100000,"estimatedTotalInputBytes":1250000,"estimatedTotalReservedOutputTokens":172032}`。这组估算适合 `standard`，因为调用数和累计输入已超过 `compact`。估算是规划依据，不会自动提高服务端限额，也不应由 planner 自行填写 `limits` 来补差。
+
+| 档位 | 节点 | 单节点初始轮次 | 整轮调用 | 单次 / 累计输入 | 单次 / 累计输出预留（token） | 单产物 / 单节点产物总量 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| `compact` | 12 | 12 | 16 | 128 KiB / 1 MiB | 4,096 / 65,536 | 128 KiB / 256 KiB |
+| `standard` | 12 | 25 | 40 | 256 KiB / 4 MiB | 8,192 / 327,680 | 128 KiB / 256 KiB |
+| `heavy` | 16 | 50 | 80 | 512 KiB / 12 MiB | 12,288 / 983,040 | 256 KiB / 512 KiB |
+| `intensive` | 24 | 80 | 140 | 768 KiB / 24 MiB | 16,384 / 2,293,760 | 512 KiB / 1 MiB |
+
 ## 工具速查
 
 - `formation_plan_lock({ workspaceRoot?, userGoal, plan, allowedReportOutputs?, allowedApplyTargets?, specPath?, lockPlannerAgent?, supervisorMode? })`
   - 校验并锁定计划，返回 `runId`、`planHash` 与隔离目录路径；务必传入 `userGoal`（用户初始需求原文），Stage 3 独立审查会直接对照 `USER_GOAL` 核验产出是否对齐初始要求。
   - 新 run 的 Stage 2–4 保留 Astra / Opus 的额度（即使不是本次 planner 也不调用）；Sol 等其他模型可以在多个阶段复用，普通聊天不受此规则限制。
   - 默认 `lockPlannerAgent: true, supervisorMode: "independent"`。只有用户在规划阶段明确同意，且当前模型不受保护，才同时设置 `lockPlannerAgent: false, supervisorMode: "planner"`，绑定实际调用计划锁的原生规划 agent。该模式不冻结会话，也不改变计划哈希、DAG 或权限白名单。
-  - `plan` 结构：`{ version: 1, name, tasks: [{ id, role: "code"|"write"|"research"|"figure"|"review", instruction, dependsOn?, inputs?: [{ from: "workspace"|"task", path, task? }], outputs: [{ path, format?: "text"|"json"|"python"|"svg", mustContain?: [...] }] }] }`
-  - `plan` 中禁止出现 `provider`、`model`、`script`、`limits` 等字段（服务端直接拒绝）。
+  - Planner 提交的 `plan` 结构：`{ version: 1, name, tier, tierReason, workloadEstimate, tasks: [{ id, role: "code"|"write"|"research"|"figure"|"review", instruction, dependsOn?, inputs?: [{ from: "workspace"|"task", path, task? }], outputs: [{ path, format?: "text"|"json"|"python"|"svg", mustContain?: [...] }] }] }`。
+  - `plan` 不得写入 `provider`、`model`、`script`；选档用 `tier`，planner 不自行覆盖 `limits`。
 - `formation_run({ workspaceRoot?, runId, async? })`
   - 执行已锁定的 DAG 任务图，返回精简摘要（<= 2000 字符）、节点状态与隔离区产物路径。
 - `formation_resume({ workspaceRoot?, runId, repairTasks?, autoRoute?, autoReview?, maxAutoRounds? })`

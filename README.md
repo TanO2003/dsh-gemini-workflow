@@ -2,7 +2,7 @@
 
 > 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的多模型**四阶段编队工作流**插件：在会话内对齐需求、锁定 DAG 计划，再经隔离执行、独立审查、报告暂存与人工写回交付。模型负责生成计划与产物，宿主负责预算、路径围栏、审查闸门与审计。
 
-![version](https://img.shields.io/badge/version-2.0.5-blue)
+![version](https://img.shields.io/badge/version-2.0.6-blue)
 ![dsh](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5%20%3C0.3.0-green)
 ![node](https://img.shields.io/badge/node-%E2%89%A520-yellowgreen)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
@@ -91,12 +91,14 @@ flowchart TD
 
 ### 分层预算
 
-| 档位 | 节点上限 | 并发 | 调用上限 | 单次输入 | 总输入 | 轮次上限 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `compact` | 12 | 2 | 16 | 128 KiB | 512 KiB | 12 |
-| `standard` | 12 | 4 | 40 | 256 KiB | 1.5 MiB | 25 |
-| `heavy` | 16 | 4 | 80 | 512 KiB | 4 MiB | 50 |
-| `intensive` | 24 | 6 | 140 | 768 KiB | 8 MiB | 80 |
+| 档位 | 节点上限 | 并发 | 调用上限 | 单次输入 | 累计输入 | 单次输出预留（token） | 累计输出预留（token） | 轮次上限 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `compact` | 12 | 2 | 16 | 128 KiB | 1 MiB | 4,096 | 65,536 | 12 |
+| `standard` | 12 | 4 | 40 | 256 KiB | 4 MiB | 8,192 | 327,680 | 25 |
+| `heavy` | 16 | 4 | 80 | 512 KiB | 12 MiB | 12,288 | 983,040 | 50 |
+| `intensive` | 24 | 6 | 140 | 768 KiB | 24 MiB | 16,384 | 2,293,760 | 80 |
+
+档位默认累计输出预留等于调用上限乘以单次输出预留；这是宿主预算，不是账单或供应商配额。累计输入独立计量，连续大请求仍可能提前达到输入上限。显式预算覆盖仍然有效；已锁定的 run 不会自动更换预算。
 
 run 级超限记 `run-hard-limit`，task 级超限记 `task-hard-limit`；软轮次上限暂停任务，由 supervisor 在档位硬上限内决定是否扩容。运行时限制与初始计划哈希分离，恢复不重置累计用量。
 
@@ -161,6 +163,7 @@ Windows 无法创建符号链接时，相关安全夹具仅在真实 `EPERM` 能
 
 | 版本 | 变更 |
 | --- | --- |
+| **2.0.6** | 调整四档累计输入预算；默认累计输出预留覆盖档位标称调用数，保留原有单次上限。 |
 | **2.0.5** | 修复控制台「主控监视模型 / 档位 / 模块化 Stage」下拉框保存后回退默认值的问题：这些控件用 `data-bind` 渲染却按 `id` 绑定监听器，导致 change 从未生效；改为与其它角色一致的 `data-bind` 绑定，并补充回归测试。 |
 | **2.0.4** | 模型额度保护与规划 agent 锁拆分为独立策略：Stage 2–4 保留 Astra / Opus；新增 `lockPlannerAgent` / `supervisorMode` 与 `formation_supervise`，支持原规划 agent 锁内兼任监视（暂停 / 续跑 / 延展 / 解阻），不改已锁 DAG。 |
 | **2.0.3** | 修复 Stage 2 预算误判（零调用即 `task-hard-limit`）与恢复后 `maxTokens` 回落到适配器默认值导致的 `EOUTPUTCAP`；原生子代理按角色收敛可见工具；预算暂停记录触发指标。 |

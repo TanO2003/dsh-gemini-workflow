@@ -57,6 +57,33 @@ function childResult(args, text = resultText) {
   return { childId: args.childId || `child-${args.taskId}`, text, stopReason: 'completed', usage: { inputTokens: 1, outputTokens: 1 } };
 }
 
+test('compact native task reaches 12 requests with default I/O pools; explicit tighter pools still pause', async t => {
+  for (const limits of [undefined, { maxTotalReservedOutputTokens: 32768 }]) {
+    await t.test(limits ? 'explicit eight-request output budget' : 'default compact budget', async t => {
+      const { svc, base, lock } = await fixture(t, async args => {
+        assert.equal(args.role, 'executor');
+        await args.onChild({ childId: 'budget-test-child' });
+        for (let i = 0; i < 12; i += 1) await args.onStep({ inputBytes: 64 * 1024 });
+        return childResult(args);
+      });
+      await lock({ plan: { ...plan, ...(limits ? { limits } : {}) } });
+      const result = await svc.executeRun({ ...base, parent: actor, sessionId: actor.session.id });
+      const calls = limits ? 8 : 12;
+      assert.equal(result.stage, limits ? 'PAUSED' : 'EXECUTED');
+      assert.deepEqual(result.usage, {
+        calls, inputBytes: calls * 64 * 1024, outputTokensReserved: calls * 4096,
+      });
+      if (limits) {
+        assert.equal(result.nodes[0].error.message, 'run-hard-limit');
+        const { events } = await (await svc.getRunLedger(base)).read();
+        assert.equal(events.findLast(event => event.type === 'budget-paused')?.limitCheck.metric,
+          'maxTotalReservedOutputTokens');
+      }
+      await svc.closeRun(base);
+    });
+  }
+});
+
 test('planner supervision is opt-in, verifies runtime identity and disallows protected models', async t => {
   const { lock, supervise } = await fixture(t, () => assert.fail('must not activate'));
   await assert.rejects(lock({ supervisorMode: 'planner' }), { code: 'EPLANNERAGENTLOCKED' });

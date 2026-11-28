@@ -7,14 +7,22 @@
 export const TIER_NAMES = Object.freeze(['compact', 'standard', 'heavy', 'intensive']);
 export const DEFAULT_TIER = 'standard';
 
+// Each model request reserves its full output cap, regardless of actual usage.
+// Size the default pool to the advertised call count; explicit overrides still apply.
+function budgetPreset(limits) {
+  return Object.freeze({
+    ...limits,
+    maxTotalReservedOutputTokens: limits.maxCalls * limits.maxOutputTokensPerCall,
+  });
+}
+
 export const TIER_PRESETS = Object.freeze({
-  compact: Object.freeze({
+  compact: budgetPreset({
     maxRounds: 12,
     maxCalls: 16,
     maxInputBytesPerCall: 131072,
-    maxTotalInputBytes: 524288,
+    maxTotalInputBytes: 1 * 1024 * 1024,
     maxOutputTokensPerCall: 4096,
-    maxTotalReservedOutputTokens: 32768,
     concurrency: 2,
     supervisorMaxExtensions: 2,
     hardRoundCeiling: 30,
@@ -26,13 +34,12 @@ export const TIER_PRESETS = Object.freeze({
     maxRepairs: 3,
     maxSummaryChars: 2000,
   }),
-  standard: Object.freeze({
+  standard: budgetPreset({
     maxRounds: 25,
     maxCalls: 40,
     maxInputBytesPerCall: 262144,
-    maxTotalInputBytes: 1572864,
+    maxTotalInputBytes: 4 * 1024 * 1024,
     maxOutputTokensPerCall: 8192,
-    maxTotalReservedOutputTokens: 98304,
     concurrency: 4,
     supervisorMaxExtensions: 3,
     hardRoundCeiling: 60,
@@ -44,13 +51,12 @@ export const TIER_PRESETS = Object.freeze({
     maxRepairs: 3,
     maxSummaryChars: 2000,
   }),
-  heavy: Object.freeze({
+  heavy: budgetPreset({
     maxRounds: 50,
     maxCalls: 80,
     maxInputBytesPerCall: 524288,
-    maxTotalInputBytes: 4194304,
+    maxTotalInputBytes: 12 * 1024 * 1024,
     maxOutputTokensPerCall: 12288,
-    maxTotalReservedOutputTokens: 245760,
     concurrency: 4,
     supervisorMaxExtensions: 4,
     hardRoundCeiling: 120,
@@ -62,13 +68,12 @@ export const TIER_PRESETS = Object.freeze({
     maxRepairs: 4,
     maxSummaryChars: 2000,
   }),
-  intensive: Object.freeze({
+  intensive: budgetPreset({
     maxRounds: 80,
     maxCalls: 140,
     maxInputBytesPerCall: 786432,
-    maxTotalInputBytes: 8388608,
+    maxTotalInputBytes: 24 * 1024 * 1024,
     maxOutputTokensPerCall: 16384,
-    maxTotalReservedOutputTokens: 524288,
     concurrency: 6,
     supervisorMaxExtensions: 5,
     hardRoundCeiling: 200,

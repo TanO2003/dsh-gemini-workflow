@@ -27,7 +27,7 @@ async function mkWs() {
   return dir;
 }
 
-test('TIER_PRESETS match PROJECT.md Interface Contract #2 exact figures', () => {
+test('tier presets keep per-call limits and provide sufficient default output reservations', () => {
   assert.deepEqual(TIER_NAMES, ['compact', 'standard', 'heavy', 'intensive']);
   assert.equal(DEFAULT_TIER, 'standard');
   assert.equal(isValidTier('compact'), true);
@@ -39,9 +39,9 @@ test('TIER_PRESETS match PROJECT.md Interface Contract #2 exact figures', () => 
   assert.equal(TIER_PRESETS.compact.maxRounds, 12);
   assert.equal(TIER_PRESETS.compact.maxCalls, 16);
   assert.equal(TIER_PRESETS.compact.maxInputBytesPerCall, 131072);
-  assert.equal(TIER_PRESETS.compact.maxTotalInputBytes, 524288);
+  assert.equal(TIER_PRESETS.compact.maxTotalInputBytes, 1 * 1024 * 1024);
   assert.equal(TIER_PRESETS.compact.maxOutputTokensPerCall, 4096);
-  assert.equal(TIER_PRESETS.compact.maxTotalReservedOutputTokens, 32768);
+  assert.equal(TIER_PRESETS.compact.maxTotalReservedOutputTokens, 65536);
   assert.equal(TIER_PRESETS.compact.concurrency, 2);
   assert.equal(TIER_PRESETS.compact.supervisorMaxExtensions, 2);
   assert.equal(TIER_PRESETS.compact.hardRoundCeiling, 30);
@@ -49,9 +49,9 @@ test('TIER_PRESETS match PROJECT.md Interface Contract #2 exact figures', () => 
   assert.equal(TIER_PRESETS.standard.maxRounds, 25);
   assert.equal(TIER_PRESETS.standard.maxCalls, 40);
   assert.equal(TIER_PRESETS.standard.maxInputBytesPerCall, 262144);
-  assert.equal(TIER_PRESETS.standard.maxTotalInputBytes, 1572864);
+  assert.equal(TIER_PRESETS.standard.maxTotalInputBytes, 4 * 1024 * 1024);
   assert.equal(TIER_PRESETS.standard.maxOutputTokensPerCall, 8192);
-  assert.equal(TIER_PRESETS.standard.maxTotalReservedOutputTokens, 98304);
+  assert.equal(TIER_PRESETS.standard.maxTotalReservedOutputTokens, 327680);
   assert.equal(TIER_PRESETS.standard.concurrency, 4);
   assert.equal(TIER_PRESETS.standard.supervisorMaxExtensions, 3);
   assert.equal(TIER_PRESETS.standard.hardRoundCeiling, 60);
@@ -59,9 +59,9 @@ test('TIER_PRESETS match PROJECT.md Interface Contract #2 exact figures', () => 
   assert.equal(TIER_PRESETS.heavy.maxRounds, 50);
   assert.equal(TIER_PRESETS.heavy.maxCalls, 80);
   assert.equal(TIER_PRESETS.heavy.maxInputBytesPerCall, 524288);
-  assert.equal(TIER_PRESETS.heavy.maxTotalInputBytes, 4194304);
+  assert.equal(TIER_PRESETS.heavy.maxTotalInputBytes, 12 * 1024 * 1024);
   assert.equal(TIER_PRESETS.heavy.maxOutputTokensPerCall, 12288);
-  assert.equal(TIER_PRESETS.heavy.maxTotalReservedOutputTokens, 245760);
+  assert.equal(TIER_PRESETS.heavy.maxTotalReservedOutputTokens, 983040);
   assert.equal(TIER_PRESETS.heavy.concurrency, 4);
   assert.equal(TIER_PRESETS.heavy.supervisorMaxExtensions, 4);
   assert.equal(TIER_PRESETS.heavy.hardRoundCeiling, 120);
@@ -69,9 +69,9 @@ test('TIER_PRESETS match PROJECT.md Interface Contract #2 exact figures', () => 
   assert.equal(TIER_PRESETS.intensive.maxRounds, 80);
   assert.equal(TIER_PRESETS.intensive.maxCalls, 140);
   assert.equal(TIER_PRESETS.intensive.maxInputBytesPerCall, 786432);
-  assert.equal(TIER_PRESETS.intensive.maxTotalInputBytes, 8388608);
+  assert.equal(TIER_PRESETS.intensive.maxTotalInputBytes, 24 * 1024 * 1024);
   assert.equal(TIER_PRESETS.intensive.maxOutputTokensPerCall, 16384);
-  assert.equal(TIER_PRESETS.intensive.maxTotalReservedOutputTokens, 524288);
+  assert.equal(TIER_PRESETS.intensive.maxTotalReservedOutputTokens, 2293760);
   assert.equal(TIER_PRESETS.intensive.concurrency, 6);
   assert.equal(TIER_PRESETS.intensive.supervisorMaxExtensions, 5);
   assert.equal(TIER_PRESETS.intensive.hardRoundCeiling, 200);
